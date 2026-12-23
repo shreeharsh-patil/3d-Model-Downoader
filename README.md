@@ -57,33 +57,108 @@
 - [Node.js](https://nodejs.org/) (v18 or higher)
 - [pnpm](https://pnpm.io/) (v9 or higher; tested with v11)
 
-### Development Setup
+### Quick Start (One-Shot Copy)
+
+**Clone, install, and build for Chrome (Bash / macOS / Linux / Git Bash):**
 
 ```bash
-# Clone the repository
-git clone https://github.com/shreeharsh-patil/3d-Model-Downoader.git
-cd 3d-Model-Downoader
+git clone https://github.com/shreeharsh-patil/3d-Model-Downoader.git && cd 3d-Model-Downoader && pnpm install && pnpm build
+```
 
-# Install dependencies
+**Clone, install, and build for Chrome (Windows PowerShell):**
+
+```powershell
+git clone https://github.com/shreeharsh-patil/3d-Model-Downoader.git; if ($LASTEXITCODE -eq 0) { Set-Location 3d-Model-Downoader; pnpm install; if ($LASTEXITCODE -eq 0) { pnpm build } }
+```
+
+**Clone, install, and build for Firefox (Bash / macOS / Linux / Git Bash):**
+
+```bash
+git clone https://github.com/shreeharsh-patil/3d-Model-Downoader.git && cd 3d-Model-Downoader && pnpm install && pnpm build:firefox
+```
+
+**Clone, install, and build for Firefox (Windows PowerShell):**
+
+```powershell
+git clone https://github.com/shreeharsh-patil/3d-Model-Downoader.git; if ($LASTEXITCODE -eq 0) { Set-Location 3d-Model-Downoader; pnpm install; if ($LASTEXITCODE -eq 0) { pnpm build:firefox } }
+```
+
+### Development Setup
+
+Clone the repository and enter the folder:
+
+```bash
+git clone https://github.com/shreeharsh-patil/3d-Model-Downoader.git && cd 3d-Model-Downoader
+```
+
+Install dependencies:
+
+```bash
 pnpm install
+```
 
-# Start development mode with hot reload (Chrome)
+Start development mode with hot reload (Chrome):
+
+```bash
 pnpm dev
+```
 
-# Start development mode for Firefox
+Start development mode with hot reload (Firefox):
+
+```bash
 pnpm dev:firefox
 ```
 
 ### Production Build
 
-```bash
-# Build for Chrome (Manifest V3)
-pnpm build
-# Output in: .output/chrome-mv3
+Build for Chrome (Manifest V3 — outputs to `.output/chrome-mv3`):
 
-# Build for Firefox (Manifest V3)
+```bash
+pnpm build
+```
+
+Build for Firefox (Manifest V3 — outputs to `.output/firefox-mv3`):
+
+```bash
 pnpm build:firefox
-# Output in: .output/firefox-mv3
+```
+
+Build both Chrome and Firefox in one shot (Bash / macOS / Linux / Git Bash):
+
+```bash
+pnpm build && pnpm build:firefox
+```
+
+Build both Chrome and Firefox in one shot (Windows PowerShell):
+
+```powershell
+pnpm build; if ($LASTEXITCODE -eq 0) { pnpm build:firefox }
+```
+
+### Package ZIP Archives
+
+Package Chrome extension ZIP:
+
+```bash
+pnpm zip
+```
+
+Package Firefox extension ZIP:
+
+```bash
+pnpm zip:firefox
+```
+
+Package both Chrome and Firefox ZIPs in one shot (Bash / macOS / Linux / Git Bash):
+
+```bash
+pnpm zip && pnpm zip:firefox
+```
+
+Package both Chrome and Firefox ZIPs in one shot (Windows PowerShell):
+
+```powershell
+pnpm zip; if ($LASTEXITCODE -eq 0) { pnpm zip:firefox }
 ```
 
 ### Loading into Your Browser
@@ -188,21 +263,61 @@ Future 3D providers can be added without modifying the popup UI or background se
 
 ## Testing & Quality
 
-Automated tests are powered by [Vitest](https://vitest.dev/):
+Automated tests are powered by [Vitest](https://vitest.dev/).
+
+Run typecheck, tests, and both production builds in one shot (Bash / macOS / Linux / Git Bash):
 
 ```bash
-# Run automated test suite
+pnpm typecheck && pnpm test && pnpm build && pnpm build:firefox
+```
+
+Run typecheck, tests, and both production builds in one shot (Windows PowerShell):
+
+```powershell
+pnpm typecheck; if ($LASTEXITCODE -eq 0) { pnpm test }; if ($LASTEXITCODE -eq 0) { pnpm build }; if ($LASTEXITCODE -eq 0) { pnpm build:firefox }
+```
+
+Individual commands:
+
+Run automated test suite:
+
+```bash
 pnpm test
+```
 
-# Run tests in watch mode
+Run tests in watch mode:
+
+```bash
 pnpm test:watch
+```
 
-# Run TypeScript typecheck
+Run TypeScript typecheck:
+
+```bash
 pnpm typecheck
+```
 
-# Run linting check
+Run linting check:
+
+```bash
 pnpm lint
 ```
+
+### All Commands Reference
+
+| Command | Script | Description |
+| :--- | :--- | :--- |
+| `pnpm install` | — | Install dependencies and run `postinstall` (`wxt prepare`) |
+| `pnpm dev` | `wxt` | Start Chrome dev server with hot reload |
+| `pnpm dev:firefox` | `wxt -b firefox` | Start Firefox dev server with hot reload |
+| `pnpm build` | `wxt build` | Build production Chrome MV3 bundle (`.output/chrome-mv3`) |
+| `pnpm build:firefox` | `wxt build -b firefox` | Build production Firefox MV3 bundle (`.output/firefox-mv3`) |
+| `pnpm zip` | `wxt zip` | Package Chrome MV3 ZIP archive |
+| `pnpm zip:firefox` | `wxt zip -b firefox` | Package Firefox MV3 ZIP archive |
+| `pnpm test` | `vitest run` | Run Vitest test suite once |
+| `pnpm test:watch` | `vitest` | Run Vitest in watch mode |
+| `pnpm typecheck` | `tsc --noEmit` | Run TypeScript type checking |
+| `pnpm lint` | `tsc --noEmit` | Run lint/typecheck alias |
 
 ---
 
