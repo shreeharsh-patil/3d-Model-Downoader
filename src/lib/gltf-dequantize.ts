@@ -61,17 +61,29 @@ function dequantizeAttribute(attribute: Accessor): void {
     .setNormalized(false);
 }
 
-function dequantizePrimitive(primitive: Primitive, options: Required<DequantizeOptions>): void {
+function dequantizePrimitive(
+  primitive: Primitive,
+  options: Required<DequantizeOptions>,
+  visited: Set<Accessor>,
+): void {
   for (const semantic of primitive.listSemantics()) {
     if (options.pattern.test(semantic)) {
-      dequantizeAttribute(primitive.getAttribute(semantic)!);
+      const attribute = primitive.getAttribute(semantic)!;
+      if (!visited.has(attribute)) {
+        visited.add(attribute);
+        dequantizeAttribute(attribute);
+      }
     }
   }
 
   for (const target of primitive.listTargets()) {
     for (const semantic of target.listSemantics()) {
       if (options.pattern.test(semantic)) {
-        dequantizeAttribute(target.getAttribute(semantic)!);
+        const attribute = target.getAttribute(semantic)!;
+        if (!visited.has(attribute)) {
+          visited.add(attribute);
+          dequantizeAttribute(attribute);
+        }
       }
     }
   }
@@ -102,9 +114,10 @@ export function dequantize(options: DequantizeOptions = DEQUANTIZE_DEFAULTS): Tr
   const resolvedOptions = assignDefaults(DEQUANTIZE_DEFAULTS, options);
 
   return createTransform('dequantize', (document: Document): void => {
+    const visited = new Set<Accessor>();
     for (const mesh of document.getRoot().listMeshes()) {
       for (const primitive of mesh.listPrimitives()) {
-        dequantizePrimitive(primitive, resolvedOptions);
+        dequantizePrimitive(primitive, resolvedOptions, visited);
       }
     }
 

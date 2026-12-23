@@ -8,6 +8,7 @@ export function getModelKey(url: string | undefined, baseUrl = 'https://www.mesh
   if (!url) return undefined;
   try {
     const parsed = new URL(url, baseUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
     const directory = parsed.pathname.replace(/\/[^/]+$/, '');
     return directory && directory !== '/' ? `${parsed.origin}${directory}` : undefined;
   } catch {
@@ -15,7 +16,9 @@ export function getModelKey(url: string | undefined, baseUrl = 'https://www.mesh
   }
 }
 
-type CachedAsset = Omit<CapturedModelAsset, 'generation' | 'bufferStatus'>;
+type CachedAsset = Omit<CapturedModelAsset, 'generation' | 'bufferStatus'> & {
+  meshBacked: boolean;
+};
 
 export class MeshyModelStore {
   private currentGlb: CapturedModelAsset | null = null;
@@ -37,10 +40,11 @@ export class MeshyModelStore {
     if (this.isCurrentAsset(this.currentGlb)) {
       return this.currentGlb;
     }
-    const cached = this.glbCache.get(this.activeCandidate.modelKey) ?? this.glbCache.latest;
+    const cached = this.glbCache.get(this.activeCandidate.modelKey);
     if (cached) {
+      const { meshBacked: _meshBacked, ...asset } = cached;
       this.currentGlb = {
-        ...cached,
+        ...asset,
         modelKey: this.activeCandidate.modelKey,
         generation: this.activeCandidate.generation,
         bufferStatus: 'ready',
@@ -86,14 +90,23 @@ export class MeshyModelStore {
     };
     this.activeCandidate = candidate;
 
-    const cached = this.glbCache.get(candidate.modelKey) ?? this.glbCache.latest;
+    const cached = this.glbCache.get(candidate.modelKey);
     if (cached) {
-      this.currentGlb = {
-        ...cached,
+      const { meshBacked, ...asset } = cached;
+      const restored: CapturedModelAsset = {
+        ...asset,
         modelKey: candidate.modelKey,
         generation: candidate.generation,
         bufferStatus: 'ready',
       };
+      this.currentGlb = restored;
+      if (isNew) {
+        if (meshBacked) {
+          this.currentMeshAsset = restored;
+        } else if ((restored.metadata?.animationCount ?? 0) > 0) {
+          this.currentAnimAssets.set(restored.sourceUrl || 'cached_anim', restored);
+        }
+      }
     }
     return { isNew, candidate };
   }
@@ -126,6 +139,9 @@ export class MeshyModelStore {
     const animationCount = currentMetadata?.animationCount ?? 0;
 
     let activeBuffer = buffer;
+    let cachedSourceUrl = sourceUrl;
+    let cachedCapturedAt = capturedAt;
+    let preservedExistingMesh = false;
 
     // Build the raw incoming asset
     const rawAsset: CapturedModelAsset = {
@@ -140,27 +156,32 @@ export class MeshyModelStore {
       bufferStatus: 'ready',
     };
 
+    const parsedDoc = parseGlbDocument(buffer);
     const isMotionClip =
       animationCount > 0 &&
       (meshCount === 0 ||
         (currentMetadata?.vertexCount ?? 0) < 2000 ||
         buffer.byteLength < 350 * 1024 ||
         Boolean(this.currentMeshAsset && (this.currentMeshAsset.metadata?.vertexCount ?? 0) > (currentMetadata?.vertexCount ?? 0) * 3) ||
-        Boolean(parseGlbDocument(buffer)?.gltf && isMotionClipDoc(parseGlbDocument(buffer)!.gltf, buffer.byteLength)));
+        Boolean(parsedDoc?.gltf && isMotionClipDoc(parsedDoc.gltf, parsedDoc.bin.byteLength)));
 
     if (isMotionClip) {
       // Motion clip received (armature skeleton + animation clip, with optional preview dummy mannequin)
       const clipKey = sourceUrl || `anim_${this.currentAnimAssets.size + 1}`;
       this.currentAnimAssets.set(clipKey, rawAsset);
 
-      // If we already have the real character mesh, merge this animation into it!
+      // If we already have the real character mesh, merge this animation into it,
+      // or preserve the existing character mesh when the clip cannot be merged.
       if (this.currentMeshAsset) {
+        let mergedSuccessfully = false;
         const mergeRes = mergeGlbAnimations(this.currentMeshAsset.buffer, buffer);
         if (mergeRes.merged) {
           const val = validateGlb(mergeRes.buffer);
           if (val.valid) {
+            mergedSuccessfully = true;
             activeBuffer = mergeRes.buffer;
             currentMetadata = val.metadata ?? this.currentMeshAsset.metadata;
+            cachedSourceUrl = this.currentMeshAsset.sourceUrl ?? sourceUrl;
             this.currentMeshAsset = {
               ...this.currentMeshAsset,
               buffer: activeBuffer,
@@ -169,6 +190,38 @@ export class MeshyModelStore {
               capturedAt,
             };
           }
+        }
+        if (!mergedSuccessfully) {
+          preservedExistingMesh = true;
+          activeBuffer = this.currentMeshAsset.buffer;
+          currentMetadata = this.currentMeshAsset.metadata;
+          cachedSourceUrl = this.currentMeshAsset.sourceUrl ?? sourceUrl;
+          cachedCapturedAt = this.currentMeshAsset.capturedAt;
+        }
+      } else if (
+        meshCount === 0 &&
+        this.currentGlb &&
+        (this.currentGlb.metadata?.meshCount ?? 0) > 0 &&
+        (!this.activeCandidate || this.activeCandidate.modelKey === modelKey)
+      ) {
+        // Preserve a mesh-bearing low-poly animated model if a later 0-mesh clip arrives.
+        let mergedSuccessfully = false;
+        const mergeRes = mergeGlbAnimations(this.currentGlb.buffer, buffer);
+        if (mergeRes.merged) {
+          const val = validateGlb(mergeRes.buffer);
+          if (val.valid) {
+            mergedSuccessfully = true;
+            activeBuffer = mergeRes.buffer;
+            currentMetadata = val.metadata ?? this.currentGlb.metadata;
+            cachedSourceUrl = this.currentGlb.sourceUrl ?? sourceUrl;
+          }
+        }
+        if (!mergedSuccessfully) {
+          preservedExistingMesh = true;
+          activeBuffer = this.currentGlb.buffer;
+          currentMetadata = this.currentGlb.metadata;
+          cachedSourceUrl = this.currentGlb.sourceUrl ?? sourceUrl;
+          cachedCapturedAt = this.currentGlb.capturedAt;
         }
       }
     } else {
@@ -198,32 +251,41 @@ export class MeshyModelStore {
       }
     }
 
-    const cached: CachedAsset = {
+    const cachedAssetFields: Omit<CapturedModelAsset, 'generation' | 'bufferStatus'> = {
       provider: 'meshy',
       modelKey,
-      capturedAt,
-      sourceUrl,
+      capturedAt: cachedCapturedAt,
+      sourceUrl: cachedSourceUrl,
       buffer: activeBuffer,
       byteLength: activeBuffer.byteLength,
       metadata: currentMetadata,
     };
-    this.glbCache.set(modelKey, cached);
+    const cached: CachedAsset = {
+      ...cachedAssetFields,
+      meshBacked: this.currentMeshAsset !== null,
+    };
+    if (!preservedExistingMesh || !this.activeCandidate || this.activeCandidate.modelKey === modelKey) {
+      this.glbCache.set(modelKey, cached);
+    }
     if (this.activeCandidate && this.activeCandidate.modelKey !== modelKey) {
-      this.glbCache.set(this.activeCandidate.modelKey, cached);
+      this.glbCache.set(this.activeCandidate.modelKey, {
+        ...cached,
+        modelKey: this.activeCandidate.modelKey,
+      });
     }
 
     if (!this.activeCandidate) {
       this.activeCandidate = {
         provider: 'meshy',
         modelKey,
-        binaryUrl: sourceUrl,
-        detectedAt: capturedAt,
+        binaryUrl: cachedSourceUrl,
+        detectedAt: cachedCapturedAt,
         generation: this.generation,
       };
     }
 
     this.currentGlb = {
-      ...cached,
+      ...cachedAssetFields,
       modelKey: this.activeCandidate.modelKey,
       generation: this.activeCandidate.generation,
       bufferStatus: 'ready',
@@ -235,7 +297,7 @@ export class MeshyModelStore {
     if (!asset || asset.bufferStatus !== 'ready') return false;
     if (!this.activeCandidate) return true;
     return (
-      (asset.modelKey === this.activeCandidate.modelKey || this.glbCache.latest?.buffer === asset.buffer) &&
+      asset.modelKey === this.activeCandidate.modelKey &&
       asset.generation === this.activeCandidate.generation
     );
   }

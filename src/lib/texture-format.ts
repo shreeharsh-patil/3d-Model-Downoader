@@ -1,9 +1,15 @@
 import { WebIO } from '@gltf-transform/core';
 import {
   ALL_EXTENSIONS,
+  Anisotropy,
+  Clearcoat,
   EXTTextureAVIF,
   EXTTextureWebP,
+  Iridescence,
   KHRTextureBasisu,
+  Specular,
+  Transmission,
+  Volume,
 } from '@gltf-transform/extensions';
 import type { TextureFormat } from './types';
 import { validateGlb } from './glb-validator';
@@ -83,6 +89,22 @@ export async function formatGlbTextures(buffer: ArrayBuffer, format: TextureForm
   for (const material of document.getRoot().listMaterials()) {
     const dataMaps = [material.getNormalTexture(), material.getMetallicRoughnessTexture(), material.getOcclusionTexture()];
     for (const texture of dataMaps) if (texture) dataTextures.add(texture);
+    const clearcoat = material.getExtension<Clearcoat>('KHR_materials_clearcoat');
+    for (const texture of [clearcoat?.getClearcoatTexture(), clearcoat?.getClearcoatRoughnessTexture(), clearcoat?.getClearcoatNormalTexture()]) {
+      if (texture) dataTextures.add(texture);
+    }
+    const anisotropy = material.getExtension<Anisotropy>('KHR_materials_anisotropy');
+    if (anisotropy?.getAnisotropyTexture()) dataTextures.add(anisotropy.getAnisotropyTexture());
+    const volume = material.getExtension<Volume>('KHR_materials_volume');
+    if (volume?.getThicknessTexture()) dataTextures.add(volume.getThicknessTexture());
+    const iridescence = material.getExtension<Iridescence>('KHR_materials_iridescence');
+    for (const texture of [iridescence?.getIridescenceTexture(), iridescence?.getIridescenceThicknessTexture()]) {
+      if (texture) dataTextures.add(texture);
+    }
+    const transmission = material.getExtension<Transmission>('KHR_materials_transmission');
+    if (transmission?.getTransmissionTexture()) dataTextures.add(transmission.getTransmissionTexture());
+    const specular = material.getExtension<Specular>('KHR_materials_specular');
+    if (specular?.getSpecularTexture()) dataTextures.add(specular.getSpecularTexture());
     const baseColor = material.getBaseColorTexture();
     if (baseColor && (material.getAlphaMode() !== 'OPAQUE' || material.getBaseColorFactor()[3] < 1)) alphaTextures.add(baseColor);
   }
@@ -100,7 +122,9 @@ export async function formatGlbTextures(buffer: ArrayBuffer, format: TextureForm
       continue;
     }
     try {
-      const convertedImage = await transcodeImage(image, texture.getMimeType(), targetMimeType, safeQuality);
+      const sourceMimeType = texture.getMimeType();
+      if (sourceMimeType === targetMimeType) continue;
+      const convertedImage = await transcodeImage(image, sourceMimeType, targetMimeType, safeQuality);
       texture.setImage(convertedImage).setMimeType(targetMimeType).setURI('');
       convertedTextureCount += 1;
     } catch (error) {

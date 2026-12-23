@@ -11,6 +11,7 @@ export class PolyPizzaProvider implements ModelProvider {
     if (!url) return false;
     try {
       const parsed = new URL(url);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
       const host = parsed.hostname.toLowerCase();
       return (
         host === 'poly.pizza' ||
@@ -41,16 +42,17 @@ export class PolyPizzaProvider implements ModelProvider {
     if (!url || typeof url !== 'string') return false;
     try {
       const parsed = new URL(url);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
       const pathname = parsed.pathname.toLowerCase();
-      const is3d = pathname.endsWith('.glb') || pathname.includes('.glb') || pathname.endsWith('.obj') || pathname.endsWith('.gltf');
+      const is3d = /\.(?:glb|gltf|obj)$/i.test(pathname);
       if (!is3d) return false;
 
       const host = parsed.hostname.toLowerCase();
       return (
-        host.includes('poly.pizza') ||
-        host.includes('polypizza.net') ||
-        host.includes('cloudfront.net') ||
-        host.includes('amazonaws.com')
+        host === 'poly.pizza' || host.endsWith('.poly.pizza') ||
+        host === 'polypizza.net' || host.endsWith('.polypizza.net') ||
+        host === 'cloudfront.net' || host.endsWith('.cloudfront.net') ||
+        host === 'amazonaws.com' || host.endsWith('.amazonaws.com')
       );
     } catch {
       return false;

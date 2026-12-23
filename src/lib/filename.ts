@@ -23,7 +23,7 @@ export function sanitizeFilename(rawName: string | undefined, provider: WebsiteI
 
   // Strip extension if present in rawName
   let clean = rawName.trim();
-  clean = clean.replace(/\.(glb|gltf|bin|zip|stl|obj|usdz)$/i, '');
+  clean = clean.replace(/\.(glb|gltf|fbx|bin|zip|stl|obj|usdz)$/i, '');
 
   // Replace invalid filesystem characters with an underscore
   clean = clean.replace(FORBIDDEN_FS_CHARS, '_');

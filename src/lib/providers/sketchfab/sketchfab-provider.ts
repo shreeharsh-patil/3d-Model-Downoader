@@ -11,6 +11,7 @@ export class SketchfabProvider implements ModelProvider {
     if (!url) return false;
     try {
       const parsed = new URL(url);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
       const host = parsed.hostname.toLowerCase();
       return host === 'sketchfab.com' || host.endsWith('.sketchfab.com');
     } catch {
@@ -40,13 +41,12 @@ export class SketchfabProvider implements ModelProvider {
     if (!url || typeof url !== 'string') return false;
     try {
       const parsed = new URL(url);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
       const pathname = parsed.pathname.toLowerCase();
       const host = parsed.hostname.toLowerCase();
 
       const is3dAsset =
-        pathname.endsWith('.glb') ||
-        pathname.includes('.glb') ||
-        pathname.endsWith('.gltf') ||
+        /\.(?:glb|gltf)$/i.test(pathname) ||
         pathname.includes('file.osgjs') ||
         pathname.includes('model_file.bin') ||
         (pathname.includes('/models/') && (pathname.includes('/download') || pathname.includes('archive')));
@@ -54,9 +54,9 @@ export class SketchfabProvider implements ModelProvider {
       if (!is3dAsset) return false;
 
       return (
-        host.includes('sketchfab.com') ||
-        host.includes('cloudfront.net') ||
-        host.includes('amazonaws.com')
+        host === 'sketchfab.com' || host.endsWith('.sketchfab.com') ||
+        host === 'cloudfront.net' || host.endsWith('.cloudfront.net') ||
+        host === 'amazonaws.com' || host.endsWith('.amazonaws.com')
       );
     } catch {
       return false;

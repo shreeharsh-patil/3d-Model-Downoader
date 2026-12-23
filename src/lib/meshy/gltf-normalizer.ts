@@ -230,15 +230,21 @@ function readUnsignedShortAccessorAsFloats(gltf: GltfDocument, bin: Uint8Array, 
     }
   }
 
-  for (let elementIndex = 0; elementIndex < accessor.count; elementIndex += 1) {
-    for (let componentIndex = 0; componentIndex < componentCount; componentIndex += 1) {
-      const value = output[elementIndex * componentCount + componentIndex];
-      min[componentIndex] = Math.min(min[componentIndex], value);
-      max[componentIndex] = Math.max(max[componentIndex], value);
+  if (accessor.count > 0) {
+    for (let elementIndex = 0; elementIndex < accessor.count; elementIndex += 1) {
+      for (let componentIndex = 0; componentIndex < componentCount; componentIndex += 1) {
+        const value = output[elementIndex * componentCount + componentIndex];
+        min[componentIndex] = Math.min(min[componentIndex], value);
+        max[componentIndex] = Math.max(max[componentIndex], value);
+      }
     }
   }
 
-  return { data: new Uint8Array(output.buffer), min, max };
+  return {
+    data: new Uint8Array(output.buffer),
+    min: accessor.count > 0 ? min : undefined,
+    max: accessor.count > 0 ? max : undefined,
+  };
 }
 
 function getPositionAccessorIndices(gltf: GltfDocument) {
@@ -262,10 +268,10 @@ function hasQuantizedMeshAttributes(gltf: GltfDocument) {
   function dependsOnExtension(semantic: string, accessorIndex: number): boolean {
     const accessor = gltf.accessors?.[accessorIndex];
     if (!accessor || accessor.componentType === COMPONENT_FLOAT) return false;
-    if (semantic === 'JOINTS_0' || semantic === 'JOINTS_1') {
+    if (/^JOINTS_/.test(semantic)) {
       return ![COMPONENT_UNSIGNED_BYTE, COMPONENT_UNSIGNED_SHORT].includes(accessor.componentType);
     }
-    if (semantic === 'WEIGHTS_0' || semantic === 'WEIGHTS_1') {
+    if (/^WEIGHTS_/.test(semantic)) {
       return ![COMPONENT_UNSIGNED_BYTE, COMPONENT_UNSIGNED_SHORT].includes(accessor.componentType) || !accessor.normalized;
     }
     if (/^(TEXCOORD_|COLOR_)/.test(semantic)) {
@@ -347,8 +353,13 @@ export function normalizeQuantizedPositionsInGlb(buffer: ArrayBuffer): ArrayBuff
       accessor.byteOffset = 0;
       accessor.componentType = COMPONENT_FLOAT;
       delete accessor.normalized;
-      accessor.min = converted.min;
-      accessor.max = converted.max;
+      if (converted.min && converted.max) {
+        accessor.min = converted.min;
+        accessor.max = converted.max;
+      } else {
+        delete accessor.min;
+        delete accessor.max;
+      }
       delete accessor.sparse;
 
       convertedCount += 1;
