@@ -1,6 +1,6 @@
 <script lang="ts">
   import { browser } from '#imports';
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import type { DownloaderSettings, ExportFormat, TabState, TextureFormat } from '../../src/lib/types';
 
   let tabState: TabState | null = null;
@@ -11,15 +11,36 @@
   let showSettings = false;
   let showHistory = false;
   let userMessage = '';
+  let isErrorMessage = false;
   let copyFeedback = false;
   let messageTimeout: ReturnType<typeof setTimeout> | undefined;
+  let copyTimeout: ReturnType<typeof setTimeout> | undefined;
+  let loadSeq = 0;
 
-  function setNotification(msg: string) {
+  function clearNotificationTimer() {
+    if (messageTimeout) {
+      clearTimeout(messageTimeout);
+      messageTimeout = undefined;
+    }
+  }
+
+  function isValidTabState(value: unknown): value is TabState {
+    return typeof value === 'object' && value !== null && 'isSupportedWebsite' in value;
+  }
+
+  function isValidSettings(value: unknown): value is DownloaderSettings {
+    return typeof value === 'object' && value !== null && 'exportFormat' in value && Array.isArray((value as DownloaderSettings).downloadHistory);
+  }
+
+  function setNotification(msg: string, isError = false) {
     userMessage = msg;
-    if (messageTimeout) clearTimeout(messageTimeout);
+    isErrorMessage = isError;
+    clearNotificationTimer();
     messageTimeout = setTimeout(() => {
       userMessage = '';
-    }, 4000);
+      isErrorMessage = false;
+      messageTimeout = undefined;
+    }, isError ? 12000 : 4000);
   }
 
   function formatBytes(bytes?: number): string {
@@ -30,36 +51,59 @@
     return `${kb.toFixed(1)} KB`;
   }
 
-  async function loadData(preserveNotification = false, refresh = false) {
-    loading = true;
-    if (!preserveNotification) userMessage = '';
+  async function loadData(preserveNotification = false, refresh = false, silent = false) {
+    const reqSeq = ++loadSeq;
+    if (!silent) loading = true;
+    if (!preserveNotification) {
+      clearNotificationTimer();
+      userMessage = '';
+    }
     try {
       const [activeTabRes, settingsRes] = await Promise.all([
         browser.runtime.sendMessage({ type: refresh ? 'refresh-active-tab' : 'get-active-tab-state', refresh }),
         browser.runtime.sendMessage({ type: 'get-settings' }),
       ]);
-      tabState = activeTabRes as TabState;
-      settings = settingsRes as DownloaderSettings;
+      if (reqSeq !== loadSeq) return;
+      if (isValidTabState(activeTabRes)) {
+        tabState = activeTabRes;
+      }
+      if (isValidSettings(settingsRes)) {
+        settings = settingsRes;
+      }
       if (settings?.exportFormat) {
         selectedFormat = settings.exportFormat;
       }
+      if (tabState?.model?.format === 'fbx' || tabState?.page?.activeModelFormat === 'fbx') {
+        if (selectedFormat !== 'fbx' && !settings?.exportFormat) {
+          selectedFormat = 'fbx';
+        }
+      } else if (selectedFormat === 'fbx') {
+        selectedFormat = 'glb';
+      }
       if (refresh) {
-        setNotification('Model detection refreshed.');
+        if (tabState?.isSupportedWebsite && !tabState?.page?.injected) {
+          setNotification('Extension is not active in this tab yet. Reload this page and try again.', true);
+        } else {
+          setNotification('Model detection refreshed.');
+        }
       }
     } catch {
-      setNotification('Failed to communicate with the background worker. Please retry.');
+      if (reqSeq === loadSeq && !silent) {
+        setNotification('Failed to communicate with the background worker. Please retry.', true);
+      }
     } finally {
-      loading = false;
+      if (reqSeq === loadSeq && !silent) loading = false;
     }
   }
 
   async function selectExportFormat(format: ExportFormat) {
     selectedFormat = format;
     try {
-      settings = (await browser.runtime.sendMessage({
+      const updated = await browser.runtime.sendMessage({
         type: 'update-settings',
         settings: { exportFormat: format },
-      })) as DownloaderSettings;
+      });
+      if (isValidSettings(updated)) settings = updated;
     } catch {
       // ignore
     }
@@ -73,6 +117,7 @@
   async function downloadModel() {
     if (actionLoading) return;
     actionLoading = true;
+    clearNotificationTimer();
     userMessage = '';
 
     try {
@@ -89,49 +134,79 @@
             : `${formatLabel} download started.`,
         );
       } else {
-        setNotification(res?.error ?? 'No active model found. Open or select a model first.');
+        setNotification(res?.error ?? 'No active model found. Open or select a model first.', true);
       }
     } catch (err) {
-      setNotification(err instanceof Error ? err.message : 'Download request failed.');
+      setNotification(err instanceof Error ? err.message : 'Download request failed.', true);
     } finally {
       actionLoading = false;
-      await loadData(true);
+      await loadData(true, false, true);
     }
   }
 
   async function openWorkspace(targetUrl?: string | Event) {
-    if (typeof targetUrl === 'string' && targetUrl.trim().length > 0) {
-      await browser.tabs.create({ url: targetUrl });
-    } else {
-      await browser.runtime.sendMessage({ type: 'open-workspace' });
+    try {
+      if (typeof targetUrl === 'string' && targetUrl.trim().length > 0) {
+        await browser.tabs.create({ url: targetUrl });
+      } else {
+        await browser.runtime.sendMessage({ type: 'open-workspace' });
+      }
+    } catch {
+      setNotification('Failed to open workspace tab. Please retry.', true);
     }
   }
 
   async function updateTextureFormat(event: Event) {
     const format = (event.currentTarget as HTMLSelectElement).value as TextureFormat;
-    settings = (await browser.runtime.sendMessage({
-      type: 'update-settings',
-      settings: { textureFormat: format },
-    })) as DownloaderSettings;
+    try {
+      const updated = await browser.runtime.sendMessage({
+        type: 'update-settings',
+        settings: { textureFormat: format },
+      });
+      if (isValidSettings(updated)) {
+        settings = updated;
+      } else {
+        setNotification('Failed to save texture format preference.', true);
+      }
+    } catch {
+      setNotification('Failed to save texture format preference.', true);
+    }
   }
 
   async function toggleAutoAsk(event: Event) {
     const checked = (event.currentTarget as HTMLInputElement).checked;
-    settings = (await browser.runtime.sendMessage({
-      type: 'update-settings',
-      settings: { autoAskToDownload: checked },
-    })) as DownloaderSettings;
+    try {
+      const updated = await browser.runtime.sendMessage({
+        type: 'update-settings',
+        settings: { autoAskToDownload: checked },
+      });
+      if (isValidSettings(updated)) {
+        settings = updated;
+      } else {
+        setNotification('Failed to save prompt preference.', true);
+      }
+    } catch {
+      setNotification('Failed to save prompt preference.', true);
+    }
   }
 
   async function handleClearHistory() {
-    await browser.runtime.sendMessage({ type: 'clear-download-history' });
-    if (settings) {
-      settings.downloadHistory = [];
+    try {
+      const res = (await browser.runtime.sendMessage({ type: 'clear-download-history' })) as { ok?: boolean } | undefined;
+      if (res?.ok === false) {
+        setNotification('Failed to clear download history. Please retry.', true);
+        return;
+      }
+      if (settings) {
+        settings.downloadHistory = [];
+      }
+    } catch {
+      setNotification('Failed to clear download history. Please retry.', true);
     }
   }
 
   async function copyModelInfo() {
-    if (!tabState?.model && !tabState?.page?.hasDecodedGlb) return;
+    if (!tabState || !hasModel) return;
     const model = tabState.model;
     const size = model?.size ?? tabState.page?.lastGlbSize;
     const name = model?.name ?? tabState.page?.modelName ?? 'Unknown Model';
@@ -149,8 +224,10 @@
     try {
       await navigator.clipboard.writeText(text);
       copyFeedback = true;
-      setTimeout(() => {
+      if (copyTimeout) clearTimeout(copyTimeout);
+      copyTimeout = setTimeout(() => {
         copyFeedback = false;
+        copyTimeout = undefined;
       }, 2000);
     } catch {
       // ignore
@@ -162,6 +239,7 @@
   let lastPreviewUrl = '';
 
   $: hasModel = Boolean(tabState?.model || tabState?.page?.hasDecodedGlb || tabState?.page?.hasActiveModel);
+  $: isFbxSource = tabState?.model?.format === 'fbx' || tabState?.page?.activeModelFormat === 'fbx';
   $: modelSize = tabState?.model?.size ?? tabState?.page?.lastGlbSize;
   $: modelName = tabState?.model?.name ?? tabState?.page?.modelName ?? 'Current 3D Model';
   $: previewUrl = tabState?.model?.previewUrl ?? tabState?.previewUrl ?? tabState?.page?.previewUrl;
@@ -170,7 +248,7 @@
     (tabState?.page?.metadata?.animationCount ?? 0) > 0 ||
     (tabState?.model?.metadata?.skinCount ?? 0) > 0 ||
     (tabState?.page?.metadata?.skinCount ?? 0) > 0 ||
-    /(?:animation|animate|rigging|auto-rigging|motion)/i.test(tabState?.pageUrl ?? '')
+    /(?:animation|animate|rigging|auto-rigging|motion)/i.test(tabState?.url ?? '')
   );
 
   $: if (previewUrl !== lastPreviewUrl) {
@@ -180,6 +258,17 @@
   }
 
   onMount(loadData);
+
+  onDestroy(() => {
+    if (messageTimeout) {
+      clearTimeout(messageTimeout);
+      messageTimeout = undefined;
+    }
+    if (copyTimeout) {
+      clearTimeout(copyTimeout);
+      copyTimeout = undefined;
+    }
+  });
 </script>
 
 <main>
@@ -251,6 +340,9 @@
           on:change={updateExportFormatSetting}
           class="select-input"
         >
+          {#if isFbxSource || selectedFormat === 'fbx'}
+            <option value="fbx">FBX (Original Quad Mesh)</option>
+          {/if}
           <option value="glb">GLB (Universal glTF 2.0)</option>
           <option value="stl">STL (3D Printing)</option>
           <option value="obj">OBJ (Wavefront 3D)</option>
@@ -374,8 +466,14 @@
           <line x1="12" y1="22.08" x2="12" y2="12"></line>
         </svg>
       </div>
-      <p class="empty-title">Select a 3D Model</p>
-      <p class="muted">Click or open a model in the workspace to inspect and download it.</p>
+      <p class="empty-title">{tabState?.page?.injected === false || (tabState?.isSupportedWebsite && !tabState?.page) ? 'Reload This Page' : 'Select a 3D Model'}</p>
+      <p class="muted">
+        {#if tabState?.page?.injected === false || (tabState?.isSupportedWebsite && !tabState?.page)}
+          Reload this tab after installing or updating PolyFetch 3D so it can detect the active model.
+        {:else}
+          Click or open a model in the workspace to inspect and download it.
+        {/if}
+      </p>
       <button class="ghost-btn" on:click={() => loadData(false, true)}>Refresh detection</button>
     </div>
   {:else}
@@ -437,7 +535,9 @@
         <div class="format-picker-header">
           <span class="format-picker-title">Export format</span>
           <span class="format-hint">
-            {#if selectedFormat === 'stl'}
+            {#if selectedFormat === 'fbx'}
+              Original quad mesh (.fbx)
+            {:else if selectedFormat === 'stl'}
               3D Print mesh (.stl)
             {:else if selectedFormat === 'obj'}
               Wavefront (.obj)
@@ -450,7 +550,18 @@
             {/if}
           </span>
         </div>
-        <div class="format-pills-row">
+        <div class="format-pills-row" class:six-cols={isFbxSource}>
+          {#if isFbxSource}
+            <button
+              type="button"
+              class="format-pill-btn"
+              class:active={selectedFormat === 'fbx'}
+              on:click={() => selectExportFormat('fbx')}
+              title="Lossless original FBX file preserving quad topology, rigging & embedded textures"
+            >
+              FBX
+            </button>
+          {/if}
           <button
             type="button"
             class="format-pill-btn"
@@ -497,9 +608,9 @@
             ZIP
           </button>
         </div>
-        {#if isAnimated && selectedFormat !== 'glb'}
+        {#if isAnimated && selectedFormat !== 'glb' && selectedFormat !== 'fbx'}
           <div class="format-warning">
-            ⚠️ <strong>{selectedFormat.toUpperCase()}</strong> does not support animations or skeletons. Switch to <strong>GLB</strong> to play animations in Blender.
+            ⚠️ <strong>{selectedFormat.toUpperCase()}</strong> does not support animations or skeletons. Switch to <strong>GLB</strong>{#if isFbxSource} or <strong>FBX</strong>{/if} to preserve animations in Blender.
           </div>
         {/if}
       </div>
@@ -556,7 +667,10 @@
   {/if}
 
   {#if userMessage}
-    <div class="alert" class:error-alert={userMessage.includes('failed') || userMessage.includes('Error')}>
+    <div
+      class="alert"
+      class:error-alert={isErrorMessage}
+    >
       {userMessage}
     </div>
   {/if}
@@ -928,6 +1042,10 @@
     display: grid;
     grid-template-columns: repeat(5, 1fr);
     gap: 6px;
+  }
+
+  .format-pills-row.six-cols {
+    grid-template-columns: repeat(6, 1fr);
   }
 
   .format-pill-btn {

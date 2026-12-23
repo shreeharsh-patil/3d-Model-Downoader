@@ -11,6 +11,7 @@ export class LumaProvider implements ModelProvider {
     if (!url) return false;
     try {
       const parsed = new URL(url);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
       const host = parsed.hostname.toLowerCase();
       return host === 'lumalabs.ai' || host.endsWith('.lumalabs.ai');
     } catch {
@@ -36,18 +37,19 @@ export class LumaProvider implements ModelProvider {
     if (!url || typeof url !== 'string') return false;
     try {
       const parsed = new URL(url);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
       const pathname = parsed.pathname.toLowerCase();
 
       // Must be a .glb asset
-      const isGlb = pathname.endsWith('.glb') || pathname.includes('.glb');
+      const isGlb = /\.glb$/i.test(pathname);
       if (!isGlb) return false;
 
       const host = parsed.hostname.toLowerCase();
       return (
-        host.includes('lumalabs.ai') ||
-        host.includes('lumalabs.com') ||
-        host.includes('storage.googleapis.com') ||
-        host.includes('cloudfront.net')
+        host === 'lumalabs.ai' || host.endsWith('.lumalabs.ai') ||
+        host === 'lumalabs.com' || host.endsWith('.lumalabs.com') ||
+        host === 'storage.googleapis.com' ||
+        host === 'cloudfront.net' || host.endsWith('.cloudfront.net')
       );
     } catch {
       return false;

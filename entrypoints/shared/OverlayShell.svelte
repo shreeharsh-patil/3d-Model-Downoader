@@ -27,6 +27,8 @@
   let currentAssetLabel: string | undefined;
   let currentFileFormat: string | undefined;
   let errorMessage: string | undefined;
+  let stateSeq = 0;
+  let destroyed = false;
 
   const EXIT_DURATION = 260;
 
@@ -90,25 +92,37 @@
   }
 
   function close() {
+    stateSeq += 1;
     hideOverlay();
     emitChoice('no');
   }
 
   function onModelChanged(event: Event) {
-    const generation = (event as CustomEvent<OverlayEventDetail>).detail.generation;
+    const generation = (event as CustomEvent<OverlayEventDetail>).detail?.generation;
     if (generation == null) return;
     if (visibleGeneration == null || generation <= visibleGeneration) return;
+    stateSeq += 1;
+    if (phase === 'downloading') {
+      if (hideTimer == null) scheduleAutoHide();
+      return;
+    }
     scheduleAutoHide();
   }
 
   async function onAssetReady(event: Event) {
-    const detail = (event as CustomEvent<OverlayEventDetail>).detail;
-    lastAssetSize = detail.byteLength;
-    visibleGeneration = detail.generation;
-    currentAssetLabel = detail.assetLabel ?? currentAssetLabel;
-    currentFileFormat = detail.fileFormat ?? currentFileFormat;
-    errorMessage = undefined;
-    phase = 'ready';
+    const detail = (event as CustomEvent<OverlayEventDetail>).detail ?? {};
+    if (visible && visibleGeneration != null && detail.generation != null) {
+      if (detail.generation < visibleGeneration) {
+        return;
+      }
+      if (
+        (phase === 'pending' || phase === 'processing' || phase === 'downloading') &&
+        detail.generation === visibleGeneration
+      ) {
+        return;
+      }
+    }
+    const seq = ++stateSeq;
 
     try {
       const state = await browser.runtime.sendMessage({ type: 'get-state' });
@@ -117,13 +131,23 @@
       // Keep the download prompt available if the preference cannot be read.
     }
 
+    if (destroyed || seq !== stateSeq) return;
+    lastAssetSize = detail.byteLength;
+    visibleGeneration = detail.generation;
+    currentAssetLabel = detail.assetLabel ?? currentAssetLabel;
+    currentFileFormat = detail.fileFormat ?? currentFileFormat;
+    errorMessage = undefined;
+    phase = 'ready';
     clearLeaveTimer();
     leaving = false;
     visible = true;
     scheduleAutoHide();
   }
 
-  function onDownloadPending() {
+  function onDownloadPending(event: Event) {
+    const detail = (event as CustomEvent<OverlayEventDetail>).detail ?? {};
+    stateSeq += 1;
+    if (detail.generation != null) visibleGeneration = detail.generation;
     phase = 'pending';
     errorMessage = undefined;
     clearHideTimer();
@@ -133,7 +157,9 @@
   }
 
   function onDownloadStarted(event: Event) {
-    const detail = (event as CustomEvent<OverlayEventDetail>).detail;
+    stateSeq += 1;
+    const detail = (event as CustomEvent<OverlayEventDetail>).detail ?? {};
+    if (detail.generation != null) visibleGeneration = detail.generation;
     lastAssetSize = detail.byteLength ?? lastAssetSize;
     phase = 'downloading';
     errorMessage = undefined;
@@ -143,7 +169,10 @@
     scheduleAutoHide();
   }
 
-  function onDownloadProcessing() {
+  function onDownloadProcessing(event: Event) {
+    const detail = (event as CustomEvent<OverlayEventDetail>).detail ?? {};
+    stateSeq += 1;
+    if (detail.generation != null) visibleGeneration = detail.generation;
     phase = 'processing';
     errorMessage = undefined;
     clearHideTimer();
@@ -153,9 +182,12 @@
   }
 
   function onDownloadError(event: Event) {
-    const detail = (event as CustomEvent<OverlayEventDetail>).detail;
+    stateSeq += 1;
+    const detail = (event as CustomEvent<OverlayEventDetail>).detail ?? {};
+    if (detail.generation != null) visibleGeneration = detail.generation;
     phase = 'error';
     errorMessage = detail.error ?? 'Download failed.';
+    clearHideTimer();
     clearLeaveTimer();
     leaving = false;
     visible = true;
@@ -171,6 +203,8 @@
   });
 
   onDestroy(() => {
+    destroyed = true;
+    stateSeq += 1;
     clearHideTimer();
     clearLeaveTimer();
     window.removeEventListener(events.modelChanged, onModelChanged);
@@ -183,7 +217,7 @@
 </script>
 
 {#if visible}
-  {#key lastAssetSize}
+  {#key visibleGeneration}
     <div class="box" class:leaving role="dialog" aria-live="polite">
       <button class="x" aria-label="Close" on:click={close}>×</button>
 

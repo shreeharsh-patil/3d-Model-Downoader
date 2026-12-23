@@ -19,6 +19,33 @@ let lastDownloadAt: number | undefined;
 let activeAbortController: AbortController | null = null;
 const jobs = new DownloadJobController();
 let queuedFormat: ExportFormat | undefined;
+let queuedTimeoutId: number | undefined;
+const requestedMeshForJob = new Set<string>();
+
+function getTargetOrigin(): string {
+  return window.location.origin && window.location.origin !== 'null'
+    ? window.location.origin
+    : '*';
+}
+
+function clearQueuedTimeout(): void {
+  if (queuedTimeoutId !== undefined) {
+    window.clearTimeout(queuedTimeoutId);
+    queuedTimeoutId = undefined;
+  }
+}
+
+function scheduleQueuedTimeout(job: DownloadJob): void {
+  clearQueuedTimeout();
+  queuedTimeoutId = window.setTimeout(() => {
+    queuedTimeoutId = undefined;
+    if (job.status !== 'queued' || !jobs.isCurrent(job)) return;
+    const error = 'The model was detected, but its decoded GLB is unavailable. Open the model in Meshy’s viewer and use its Export/Download action, then retry. If the extension was just reloaded, refresh this page first.';
+    jobs.transition(job, 'error', error);
+    requestedMeshForJob.delete(job.id);
+    notifyOverlay('download-error', { error, generation: job.generation, modelKey: job.modelKey });
+  }, 30000);
+}
 
 const overlayConfig = {
   eventPrefix: 'model-downloader',
@@ -146,9 +173,16 @@ async function downloadModelWithTextureFallback(
 
   if (abortController.signal.aborted || !jobs.isCurrent(job)) return;
 
+  // Fetch settings once for both texture format and export format.
+  let settings: DownloaderSettings | undefined;
+  try {
+    settings = (await browser.runtime.sendMessage({ type: 'get-settings' })) as DownloaderSettings;
+  } catch {
+    settings = undefined;
+  }
+
   // Optional texture format transcoding if configured
   try {
-    const settings = (await browser.runtime.sendMessage({ type: 'get-settings' })) as DownloaderSettings;
     if (settings?.textureFormat && settings.textureFormat !== 'default') {
       const { formatGlbTextures } = await import('../../src/lib/texture-format');
       if (!abortController.signal.aborted) {
@@ -161,15 +195,7 @@ async function downloadModelWithTextureFallback(
 
   if (abortController.signal.aborted || !jobs.isCurrent(job)) return;
 
-  let requestedFormat = targetFormat;
-  if (!requestedFormat) {
-    try {
-      const settings = (await browser.runtime.sendMessage({ type: 'get-settings' })) as DownloaderSettings;
-      requestedFormat = settings?.exportFormat ?? 'glb';
-    } catch {
-      requestedFormat = 'glb';
-    }
-  }
+  const requestedFormat = targetFormat ?? settings?.exportFormat ?? 'glb';
 
   const modelName = extractMeshyModelName();
   const filename = meshyProvider.formatFilename(modelName);
@@ -248,7 +274,9 @@ async function startModelDownload(targetFormat?: ExportFormat): Promise<{ ok: bo
         generation: job.generation,
         modelKey: job.modelKey,
       });
-      window.postMessage({ source: CONTENT_SOURCE, type: 'request-model-buffer', modelKey: job.modelKey }, '*');
+      requestedMeshForJob.add(job.id);
+      scheduleQueuedTimeout(job);
+      window.postMessage({ source: CONTENT_SOURCE, type: 'request-model-buffer', modelKey: job.modelKey }, getTargetOrigin());
       return { ok: true, queued: true };
     }
 
@@ -267,13 +295,8 @@ async function startModelDownload(targetFormat?: ExportFormat): Promise<{ ok: bo
     generation: job.generation,
     modelKey: job.modelKey,
   });
-  window.postMessage({ source: CONTENT_SOURCE, type: 'request-model-buffer', modelKey: job.modelKey }, '*');
-  window.setTimeout(() => {
-    if (job.status !== 'queued' || !jobs.isCurrent(job)) return;
-    const error = 'The model was detected, but its decoded GLB is unavailable. Open the model in Meshy’s viewer and use its Export/Download action, then retry. If the extension was just reloaded, refresh this page first.';
-    jobs.transition(job, 'error', error);
-    notifyOverlay('download-error', { error, generation: job.generation, modelKey: job.modelKey });
-  }, 30000);
+  scheduleQueuedTimeout(job);
+  window.postMessage({ source: CONTENT_SOURCE, type: 'request-model-buffer', modelKey: job.modelKey }, getTargetOrigin());
   return { ok: true, queued: true };
 }
 
@@ -285,6 +308,8 @@ function handleGlbReady(buffer: ArrayBuffer, modelKey: string, sourceUrl?: strin
   if (!validation.valid) {
     logger.warn('Meshy', 'Ignored invalid GLB from worker', validation.reason);
     if (isQueued && jobs.isCurrent(job)) {
+      clearQueuedTimeout();
+      requestedMeshForJob.delete(job.id);
       const error = validation.reason || 'The decoded model is not a valid GLB.';
       jobs.transition(job, 'error', error);
       notifyOverlay('download-error', { error, generation: job.generation, modelKey });
@@ -321,14 +346,20 @@ function handleGlbReady(buffer: ArrayBuffer, modelKey: string, sourceUrl?: strin
 
   void syncWithBackground();
 
-  if (job?.status === 'queued' && jobs.isCurrent(job)) {
-    // If this is an animation-only clip and character mesh is not yet merged, wait for the mesh
+  if (job?.status === 'queued' && jobs.isCurrent(job, cached.modelKey, cached.generation)) {
+    // If this is an animation-only clip and character mesh is not yet merged, request the mesh once and wait
     if ((cached.metadata?.meshCount ?? 0) === 0 && (cached.metadata?.animationCount ?? 0) > 0) {
-      logger.info('Meshy', 'Captured animation clip; waiting for character mesh before completing download.');
-      window.postMessage({ source: CONTENT_SOURCE, type: 'request-model-buffer', modelKey }, '*');
+      if (!requestedMeshForJob.has(job.id)) {
+        requestedMeshForJob.add(job.id);
+        logger.info('Meshy', 'Captured animation clip; waiting for character mesh before completing download.');
+        scheduleQueuedTimeout(job);
+        window.postMessage({ source: CONTENT_SOURCE, type: 'request-model-buffer', modelKey }, getTargetOrigin());
+      }
       return;
     }
-    void downloadModelWithTextureFallback(cached, job, queuedFormat);
+    clearQueuedTimeout();
+    requestedMeshForJob.delete(job.id);
+    void downloadModelWithTextureFallback(cached, job, queuedFormat).catch(() => {});
   }
 }
 
@@ -341,6 +372,8 @@ function handleModelJsonDetected(url: string | undefined, explicitModelKey?: str
   logger.debug('Meshy', 'model.json detected', { url, modelKey, isNew });
 
   if (isNew) {
+    clearQueuedTimeout();
+    requestedMeshForJob.clear();
     jobs.cancel();
     activeAbortController?.abort();
     notifyOverlay('model-changed', {
@@ -368,11 +401,20 @@ function handleModelBinaryDetected(url: string | undefined, explicitModelKey?: s
 
   logger.debug('Meshy', 'model.meshy binary URL detected', { modelKey, url });
 
-  if (meshyModelStore.currentModelKey !== modelKey) {
+  const isNew = meshyModelStore.currentModelKey !== modelKey;
+  if (isNew) {
+    clearQueuedTimeout();
+    requestedMeshForJob.clear();
     jobs.cancel();
     activeAbortController?.abort();
   }
-  meshyModelStore.noteBinary(modelKey, url ?? modelKey, capturedAt);
+  const candidate = meshyModelStore.noteBinary(modelKey, url ?? modelKey, capturedAt);
+  if (isNew) {
+    notifyOverlay('model-changed', {
+      generation: candidate.generation,
+      modelKey,
+    });
+  }
   void syncWithBackground();
 }
 
@@ -416,7 +458,7 @@ function scanExistingResources(): void {
     const routeHint = getMeshyPageModelHint(window.location.href);
     if (routeHint) {
       const currentKey = meshyModelStore.currentModelKey;
-      if (!currentKey || !currentKey.toLowerCase().includes(routeHint)) {
+      if (!currentKey || !isCorrelatedWithPage(currentKey)) {
         const pageClean = window.location.href.split('?')[0].split('#')[0];
         const modelKey = pageClean.toLowerCase().includes(routeHint) ? pageClean : `https://www.meshy.ai/workspace/text-to-3d/${routeHint}`;
         meshyModelStore.activateCandidate({
@@ -427,7 +469,7 @@ function scanExistingResources(): void {
       }
     }
 
-    window.postMessage({ source: CONTENT_SOURCE, type: 'status-request' }, '*');
+    window.postMessage({ source: CONTENT_SOURCE, type: 'status-request' }, getTargetOrigin());
   } catch {
     // ignore
   }
@@ -450,21 +492,47 @@ function installResourceObserver() {
   }
 }
 
+let lastPostId: string | undefined;
+let lastModelId: string | undefined;
+
+function getMeshyPostId(url = window.location.href): string | undefined {
+  try {
+    const parsed = new URL(url, window.location.href);
+    if (!/^\/posts\//i.test(parsed.pathname)) return undefined;
+    return parsed.pathname.match(/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})/i)?.[1]?.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
 function handleRouteChange(url?: string) {
-  logger.debug('Meshy', 'SPA Route changed', url);
-  // Only an explicit, different model id proves that the captured asset is
+  const nextUrl = url || window.location.href;
+  logger.debug('Meshy', 'SPA Route changed', nextUrl);
+  // Only an explicit, different model/post id proves that the captured asset is
   // stale. Meshy also updates generic workspace routes while a model is open.
-  const newModelId = getMeshyPageModelHint(url || window.location.href);
+  const newModelId = getMeshyPageModelHint(nextUrl);
+  const newPostId = getMeshyPostId(nextUrl);
   const currentKey = meshyModelStore.currentModelKey;
 
-  if (currentKey && newModelId && !currentKey.toLowerCase().includes(newModelId)) {
+  const modelIdChanged = Boolean(
+    currentKey &&
+    newModelId &&
+    (lastModelId ? newModelId !== lastModelId : !currentKey.toLowerCase().includes(newModelId)),
+  );
+  const postIdChanged = Boolean(lastPostId && newPostId && lastPostId !== newPostId);
+  const switchedModelAndPost = Boolean(currentKey && ((lastModelId && newPostId) || (lastPostId && newModelId)));
+  if (modelIdChanged || postIdChanged || switchedModelAndPost) {
     meshyModelStore.resetCurrentModel();
+    clearQueuedTimeout();
+    requestedMeshForJob.clear();
     jobs.cancel();
     activeAbortController?.abort();
     notifyOverlay('model-changed', {
       generation: meshyModelStore.currentGeneration,
     });
   }
+  lastPostId = newPostId;
+  lastModelId = newModelId;
 
   scanExistingResources();
   void syncWithBackground();
@@ -491,6 +559,29 @@ export default defineContentScript({
   runAt: 'document_start',
   cssInjectionMode: 'ui',
   async main(ctx) {
+    // Handle messages from popup / background
+    const listenerController = new AbortController();
+    lastPostId = getMeshyPostId(window.location.href);
+    lastModelId = getMeshyPageModelHint(window.location.href);
+    browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+      if (!message || typeof message !== 'object') return;
+
+      if (message.type === 'get-page-state' || message.type === 'refresh-detection') {
+        scanExistingResources();
+        void syncWithBackground();
+        sendResponse(getPageState());
+        return false;
+      }
+
+      if (message.type === 'download-last-mesh') {
+        startModelDownload(message.exportFormat).then(
+          (res) => sendResponse(res),
+          (error) => sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) }),
+        );
+        return true;
+      }
+    });
+
     // Listen for messages from MAIN world hook
     window.addEventListener('message', (event) => {
       if (event.source !== window) return;
@@ -499,10 +590,12 @@ export default defineContentScript({
 
       switch (data.type) {
         case 'model-buffer-error': {
-          const payload = data.payload as { modelKey?: string; error?: string };
+          const payload = data.payload as { modelKey?: string; error?: string } | undefined;
           const job = jobs.current;
-          if (job?.status === 'queued' && payload.modelKey === job.modelKey && jobs.isCurrent(job, meshyModelStore.currentModelKey, meshyModelStore.currentGeneration)) {
+          if (job?.status === 'queued' && payload?.modelKey === job.modelKey && jobs.isCurrent(job, meshyModelStore.currentModelKey, meshyModelStore.currentGeneration)) {
             const error = payload.error || 'Unable to retrieve the model.';
+            clearQueuedTimeout();
+            requestedMeshForJob.delete(job.id);
             jobs.transition(job, 'error', error);
             notifyOverlay('download-error', { error, generation: job.generation, modelKey: job.modelKey });
           }
@@ -532,10 +625,10 @@ export default defineContentScript({
           break;
         }
       }
-    });
+    }, { signal: listenerController.signal });
 
     // Request status from main world hook
-    window.postMessage({ source: CONTENT_SOURCE, type: 'status-request' }, '*');
+    window.postMessage({ source: CONTENT_SOURCE, type: 'status-request' }, getTargetOrigin());
 
     // Mount Shadow DOM Overlay UI
     const ui = await createShadowRootUi(ctx, {
@@ -550,8 +643,11 @@ export default defineContentScript({
       },
       onRemove: (app) => {
         if (app) unmount(app);
+        listenerController.abort();
         resourceObserver?.disconnect();
         activeAbortController?.abort();
+        clearQueuedTimeout();
+        requestedMeshForJob.clear();
         jobs.reset();
         meshyModelStore.dispose();
       },
@@ -563,21 +659,6 @@ export default defineContentScript({
     window.addEventListener(`${overlayConfig.eventPrefix}:user-choice`, (event) => {
       const choice = (event as CustomEvent).detail;
       void handleUserChoice(choice);
-    });
-
-    // Handle messages from popup / background
-    browser.runtime.onMessage.addListener((message) => {
-      if (!message || typeof message !== 'object') return;
-
-      if (message.type === 'get-page-state' || message.type === 'refresh-detection') {
-        scanExistingResources();
-        void syncWithBackground();
-        return Promise.resolve(getPageState());
-      }
-
-      if (message.type === 'download-last-mesh') {
-        return Promise.resolve(startModelDownload(message.exportFormat));
-      }
-    });
+    }, { signal: listenerController.signal });
   },
 });

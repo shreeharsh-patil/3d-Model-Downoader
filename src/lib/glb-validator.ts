@@ -47,6 +47,10 @@ function validateDocument(gltf: JsonObject, binByteLength: number): { reason?: s
   const samplers = Array.isArray(gltf.samplers) ? gltf.samplers : [];
   const animations = Array.isArray(gltf.animations) ? gltf.animations : [];
   const skins = Array.isArray(gltf.skins) ? gltf.skins : [];
+  if (gltf.nodes !== undefined && !Array.isArray(gltf.nodes)) {
+    return { reason: 'GLB nodes declaration must be an array.' };
+  }
+  const nodes = Array.isArray(gltf.nodes) ? gltf.nodes : undefined;
 
   if (meshes.length === 0 && animations.length === 0) return { reason: 'GLB does not contain any meshes or animations.' };
   if (buffers.length > 0) {
@@ -63,11 +67,12 @@ function validateDocument(gltf: JsonObject, binByteLength: number): { reason?: s
     if (!isObject(item) || !integer(item.byteLength)) return { reason: `bufferView ${index} is malformed.` };
     const bufferIndex = item.buffer ?? 0;
     if (!integer(bufferIndex) || bufferIndex >= Math.max(buffers.length, 1)) return { reason: `bufferView ${index} references an invalid buffer.` };
-    const offset = integer(item.byteOffset) ? item.byteOffset : 0;
+    if (item.byteOffset !== undefined && !integer(item.byteOffset)) return { reason: `bufferView ${index} has an invalid byteOffset.` };
+    const offset = item.byteOffset ?? 0;
     const embedded = buffers[bufferIndex];
     const available = isObject(embedded) && integer(embedded.byteLength) ? embedded.byteLength : binByteLength;
     if (offset + item.byteLength > available) return { reason: `bufferView ${index} exceeds its buffer bounds.` };
-    if (item.byteStride !== undefined && (!integer(item.byteStride) || item.byteStride < 4 || item.byteStride > 252)) {
+    if (item.byteStride !== undefined && (!integer(item.byteStride) || item.byteStride < 4 || item.byteStride > 252 || item.byteStride % 4 !== 0)) {
       return { reason: `bufferView ${index} has an invalid byteStride.` };
     }
   }
@@ -81,7 +86,8 @@ function validateDocument(gltf: JsonObject, binByteLength: number): { reason?: s
       const view = bufferViews[accessor.bufferView as number] as JsonObject;
       const elementSize = accessorByteSize(accessor)!;
       const stride = integer(view.byteStride) ? view.byteStride : elementSize;
-      const offset = integer(accessor.byteOffset) ? accessor.byteOffset : 0;
+      if (accessor.byteOffset !== undefined && !integer(accessor.byteOffset)) return { reason: `accessor ${index} has an invalid byteOffset.` };
+      const offset = accessor.byteOffset ?? 0;
       const required = accessor.count === 0 ? offset : offset + (accessor.count - 1) * stride + elementSize;
       if (required > (view.byteLength as number)) return { reason: `accessor ${index} exceeds bufferView bounds.` };
     }
@@ -95,7 +101,28 @@ function validateDocument(gltf: JsonObject, binByteLength: number): { reason?: s
       const indicesError = validateIndex(sparse.indices.bufferView, bufferViews.length, `accessor ${index} sparse indices`);
       const valuesError = validateIndex(sparse.values.bufferView, bufferViews.length, `accessor ${index} sparse values`);
       if (indicesError || valuesError) return { reason: indicesError ?? valuesError };
-      if (![5121, 5123, 5125].includes(sparse.indices.componentType as number)) return { reason: `accessor ${index} sparse indices use an invalid component type.` };
+      const sparseIndexComponentBytes = COMPONENT_BYTES[sparse.indices.componentType as number];
+      if (![5121, 5123, 5125].includes(sparse.indices.componentType as number) || !sparseIndexComponentBytes) {
+        return { reason: `accessor ${index} sparse indices use an invalid component type.` };
+      }
+      if (sparse.indices.byteOffset !== undefined && !integer(sparse.indices.byteOffset)) {
+        return { reason: `accessor ${index} sparse indices have an invalid byteOffset.` };
+      }
+      if (sparse.values.byteOffset !== undefined && !integer(sparse.values.byteOffset)) {
+        return { reason: `accessor ${index} sparse values have an invalid byteOffset.` };
+      }
+      const sparseIndicesView = bufferViews[sparse.indices.bufferView as number] as JsonObject;
+      const sparseValuesView = bufferViews[sparse.values.bufferView as number] as JsonObject;
+      const indicesOffset = (sparse.indices.byteOffset as number | undefined) ?? 0;
+      const valuesOffset = (sparse.values.byteOffset as number | undefined) ?? 0;
+      const indicesRequired = indicesOffset + sparse.count * sparseIndexComponentBytes;
+      const valuesRequired = valuesOffset + sparse.count * accessorByteSize(accessor)!;
+      if (indicesRequired > (sparseIndicesView.byteLength as number)) {
+        return { reason: `accessor ${index} sparse indices exceed bufferView bounds.` };
+      }
+      if (valuesRequired > (sparseValuesView.byteLength as number)) {
+        return { reason: `accessor ${index} sparse values exceed bufferView bounds.` };
+      }
     }
   }
 
@@ -113,13 +140,27 @@ function validateDocument(gltf: JsonObject, binByteLength: number): { reason?: s
         const error = validateIndex(accessorIndex, accessors.length, `mesh ${meshIndex} attribute ${semantic}`);
         if (error) return { reason: error };
       }
+      const positionIndex = primitive.attributes.POSITION;
+      const positionCount = integer(positionIndex) ? (((accessors[positionIndex] as JsonObject).count as number) ?? 0) : 0;
       if (primitive.indices !== undefined) {
         const error = validateIndex(primitive.indices, accessors.length, `mesh ${meshIndex} indices`);
         if (error) return { reason: error };
-        triangleCount += Math.floor((((accessors[primitive.indices as number] as JsonObject).count as number) ?? 0) / 3);
+        const indexCount = ((accessors[primitive.indices as number] as JsonObject).count as number) ?? 0;
+        const mode = primitive.mode === undefined ? 4 : primitive.mode;
+        if (mode === 4) {
+          triangleCount += Math.floor(indexCount / 3);
+        } else if (mode === 5 || mode === 6) {
+          triangleCount += Math.max(0, indexCount - 2);
+        }
+      } else if (positionCount > 0) {
+        const mode = primitive.mode === undefined ? 4 : primitive.mode;
+        if (mode === 4) {
+          triangleCount += Math.floor(positionCount / 3);
+        } else if (mode === 5 || mode === 6) {
+          triangleCount += Math.max(0, positionCount - 2);
+        }
       }
-      const positionIndex = primitive.attributes.POSITION;
-      if (integer(positionIndex)) vertexCount += ((accessors[positionIndex] as JsonObject).count as number) ?? 0;
+      if (integer(positionIndex)) vertexCount += positionCount;
       if (primitive.material !== undefined) {
         const error = validateIndex(primitive.material, materials.length, `mesh ${meshIndex} material`);
         if (error) return { reason: error };
@@ -176,14 +217,52 @@ function validateDocument(gltf: JsonObject, binByteLength: number): { reason?: s
           }
         }
       }
+      const channelsList = Array.isArray(anim.channels) ? anim.channels : [];
+      for (let cIndex = 0; cIndex < channelsList.length; cIndex += 1) {
+        const channel = channelsList[cIndex];
+        if (isObject(channel)) {
+          if (channel.sampler !== undefined) {
+            const samplerErr = validateIndex(channel.sampler, samplersList.length, `animation ${animIndex} channel ${cIndex} sampler`);
+            if (samplerErr) return { reason: samplerErr };
+          }
+          if (isObject(channel.target) && channel.target.node !== undefined) {
+            if (nodes !== undefined) {
+              const nodeErr = validateIndex(channel.target.node, nodes.length, `animation ${animIndex} channel ${cIndex} target node`);
+              if (nodeErr) return { reason: nodeErr };
+            } else if (!integer(channel.target.node)) {
+              return { reason: `animation ${animIndex} channel ${cIndex} target node references an invalid index.` };
+            }
+          }
+        }
+      }
     }
   }
 
   for (let skinIndex = 0; skinIndex < skins.length; skinIndex += 1) {
     const skin = skins[skinIndex];
-    if (isObject(skin) && skin.inverseBindMatrices !== undefined) {
-      const error = validateIndex(skin.inverseBindMatrices, accessors.length, `skin ${skinIndex} inverseBindMatrices`);
-      if (error) return { reason: error };
+    if (isObject(skin)) {
+      if (skin.inverseBindMatrices !== undefined) {
+        const error = validateIndex(skin.inverseBindMatrices, accessors.length, `skin ${skinIndex} inverseBindMatrices`);
+        if (error) return { reason: error };
+      }
+      if (skin.skeleton !== undefined) {
+        if (nodes !== undefined) {
+          const skeletonErr = validateIndex(skin.skeleton, nodes.length, `skin ${skinIndex} skeleton`);
+          if (skeletonErr) return { reason: skeletonErr };
+        } else if (!integer(skin.skeleton)) {
+          return { reason: `skin ${skinIndex} skeleton references an invalid index.` };
+        }
+      }
+      if (Array.isArray(skin.joints)) {
+        for (let jIndex = 0; jIndex < skin.joints.length; jIndex += 1) {
+          if (nodes !== undefined) {
+            const jointErr = validateIndex(skin.joints[jIndex], nodes.length, `skin ${skinIndex} joint ${jIndex}`);
+            if (jointErr) return { reason: jointErr };
+          } else if (!integer(skin.joints[jIndex])) {
+            return { reason: `skin ${skinIndex} joint ${jIndex} references an invalid index.` };
+          }
+        }
+      }
     }
   }
 
@@ -205,7 +284,7 @@ function validateDocument(gltf: JsonObject, binByteLength: number): { reason?: s
 }
 
 export function validateGlb(buffer: ArrayBuffer): GlbValidationResult {
-  if (!(buffer instanceof ArrayBuffer)) return fail('Provided data is not an ArrayBuffer', 0);
+  if (Object.prototype.toString.call(buffer) !== '[object ArrayBuffer]') return fail('Provided data is not an ArrayBuffer', 0);
   const byteLength = buffer.byteLength;
   if (byteLength === 0) return fail('Model data is empty (0 bytes)', 0);
   const head = new Uint8Array(buffer, 0, Math.min(byteLength, 64));
@@ -228,6 +307,7 @@ export function validateGlb(buffer: ArrayBuffer): GlbValidationResult {
   let chunkIndex = 0;
   let json: JsonObject | undefined;
   let binByteLength = 0;
+  let hasBinChunk = false;
   while (offset < declaredLength) {
     if (offset + 8 > declaredLength) return fail('GLB contains a truncated chunk header.', byteLength, version);
     const chunkLength = view.getUint32(offset, true);
@@ -248,7 +328,8 @@ export function validateGlb(buffer: ArrayBuffer): GlbValidationResult {
         return fail(`Failed to parse GLB JSON chunk: ${error instanceof Error ? error.message : String(error)}`, byteLength, version);
       }
     } else if (chunkType === GLB_BIN_CHUNK_TYPE) {
-      if (binByteLength > 0) return fail('GLB contains more than one BIN chunk.', byteLength, version);
+      if (hasBinChunk) return fail('GLB contains more than one BIN chunk.', byteLength, version);
+      hasBinChunk = true;
       binByteLength = chunkLength;
     }
     offset = end;

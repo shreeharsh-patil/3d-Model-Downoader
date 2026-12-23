@@ -11,6 +11,7 @@ export class MeshyProvider implements ModelProvider {
     if (!url) return false;
     try {
       const parsed = new URL(url);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
       const host = parsed.hostname.toLowerCase();
       return host === 'meshy.ai' || host.endsWith('.meshy.ai');
     } catch {
@@ -55,6 +56,7 @@ export class MeshyProvider implements ModelProvider {
   isModelAsset(url: string): boolean {
     try {
       const parsed = new URL(url);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
       return (
         MESHY_CONSTANTS.MODEL_JSON_PATTERN.test(parsed.pathname) ||
         MESHY_CONSTANTS.MODEL_BINARY_PATTERN.test(parsed.pathname)
@@ -67,6 +69,7 @@ export class MeshyProvider implements ModelProvider {
   isBinaryAsset(url: string): boolean {
     try {
       const parsed = new URL(url);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
       return MESHY_CONSTANTS.MODEL_BINARY_PATTERN.test(parsed.pathname);
     } catch {
       return false;

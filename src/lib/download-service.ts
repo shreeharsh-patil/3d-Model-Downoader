@@ -1,8 +1,9 @@
-import { InvalidGlbError } from './errors';
+import { DownloadError, InvalidGlbError } from './errors';
 import { sanitizeFilename } from './filename';
 import { validateGlb } from './glb-validator';
 import { logger } from './logger';
 import { convertModel } from './model-converter';
+import { isFbxBuffer } from './tripo-processing';
 import type { ExportFormat, WebsiteId } from './types';
 
 export interface DownloadOptions {
@@ -35,10 +36,17 @@ export async function executeDownload(
   const { provider, modelName, exportFormat = 'glb', skipValidation = false } = options;
 
   if (!skipValidation) {
-    const validation = validateGlb(buffer);
-    if (!validation.valid) {
-      logger.error('DownloadService', 'GLB validation failed:', validation.reason);
-      throw new InvalidGlbError(validation.reason ?? 'Unknown validation failure');
+    if (exportFormat === 'fbx') {
+      if (!isFbxBuffer(buffer)) {
+        logger.error('DownloadService', 'FBX validation failed: invalid header');
+        throw new InvalidGlbError('Invalid FBX header (expected Kaydara FBX Binary or ASCII FBX).');
+      }
+    } else {
+      const validation = validateGlb(buffer);
+      if (!validation.valid) {
+        logger.error('DownloadService', 'GLB validation failed:', validation.reason);
+        throw new InvalidGlbError(validation.reason ?? 'Unknown validation failure');
+      }
     }
   }
 
@@ -53,7 +61,11 @@ export async function executeDownload(
   // Attempt download via DOM anchor tag: fast, reliable, zero base64 transcoding overhead,
   // and handles models of any size (including large animated models) without browser IPC limits.
   let downloaded = false;
-  if (typeof document !== 'undefined' && typeof URL !== 'undefined') {
+  if (
+    typeof document !== 'undefined' &&
+    typeof URL !== 'undefined' &&
+    typeof URL.createObjectURL === 'function'
+  ) {
     const blob = new Blob([targetBuffer], { type: targetMimeType });
     const objectUrl = URL.createObjectURL(blob);
     try {
@@ -109,6 +121,12 @@ export async function executeDownload(
     } catch (err) {
       logger.debug('DownloadService', 'Background download fallback failed', err);
     }
+  }
+
+  if (!downloaded) {
+    throw new DownloadError(
+      `Could not start browser download for ${finalFilename}. Please retry or use a smaller export format.`,
+    );
   }
 
   // Record in history

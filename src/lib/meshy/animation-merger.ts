@@ -256,6 +256,7 @@ export function isMotionClipDoc(gltf: GltfDocument, binLength = 0): boolean {
 function buildNodeIndexMap(
   baseGltf: GltfDocument,
   animGltf: GltfDocument,
+  animBinLength = 0,
 ): Map<number, number> {
   const nodeMap = new Map<number, number>();
   const baseNodes = baseGltf.nodes ?? [];
@@ -263,7 +264,7 @@ function buildNodeIndexMap(
 
   // Identify dummy preview mesh nodes in animGltf to avoid copying them
   const dummyMeshNodeIndices = new Set<number>();
-  if (isMotionClipDoc(animGltf)) {
+  if (isMotionClipDoc(animGltf, animBinLength)) {
     for (let i = 0; i < animNodes.length; i++) {
       if (animNodes[i].mesh !== undefined) {
         dummyMeshNodeIndices.add(i);
@@ -373,26 +374,84 @@ function buildNodeIndexMap(
     const newIdx = baseNodes.length;
     const newNode: GltfNode = {
       name: name || `Bone_${animIdx}`,
-      translation: animNode.translation ? [...animNode.translation] : undefined,
-      rotation: animNode.rotation ? [...animNode.rotation] : undefined,
-      scale: animNode.scale ? [...animNode.scale] : undefined,
     };
+    if (animNode.matrix) {
+      newNode.matrix = [...animNode.matrix];
+    } else {
+      if (animNode.translation) newNode.translation = [...animNode.translation];
+      if (animNode.rotation) newNode.rotation = [...animNode.rotation];
+      if (animNode.scale) newNode.scale = [...animNode.scale];
+    }
     baseNodes.push(newNode);
     newlyCreatedNodeIndices.push(newIdx);
     nodeMap.set(animIdx, newIdx);
   }
 
-  // 3. Reconstruct parent-child hierarchy for copied nodes
+  // 3. Reconstruct parent-child hierarchy for copied nodes without clobbering existing base hierarchies
+  const newlyCreatedSet = new Set(newlyCreatedNodeIndices);
+  const existingChildSet = new Set<number>();
+  const parentOf = new Map<number, number>();
+  for (let parentIdx = 0; parentIdx < baseNodes.length; parentIdx += 1) {
+    for (const child of baseNodes[parentIdx].children ?? []) {
+      existingChildSet.add(child);
+      parentOf.set(child, parentIdx);
+    }
+  }
+  const isAncestor = (candidateAncestor: number, nodeIdx: number): boolean => {
+    let cur: number | undefined = nodeIdx;
+    const visited = new Set<number>();
+    while (cur !== undefined && !visited.has(cur)) {
+      if (cur === candidateAncestor) return true;
+      visited.add(cur);
+      cur = parentOf.get(cur);
+    }
+    return false;
+  };
+
   for (let animIdx = 0; animIdx < animNodes.length; animIdx += 1) {
     if (dummyMeshNodeIndices.has(animIdx)) continue;
     const animNode = animNodes[animIdx];
     const targetIdx = nodeMap.get(animIdx);
-    if (targetIdx !== undefined && animNode.children) {
-      const mappedChildren = animNode.children
-        .map((c) => nodeMap.get(c))
-        .filter((c): c is number => c !== undefined && !dummyMeshNodeIndices.has(c));
-      if (mappedChildren.length > 0) {
-        baseNodes[targetIdx].children = mappedChildren;
+    if (targetIdx === undefined || !animNode.children) continue;
+
+    // Filter dummy nodes in animation index space before mapping into base index space.
+    const mappedChildren = animNode.children
+      .filter((c) => !dummyMeshNodeIndices.has(c))
+      .map((c) => nodeMap.get(c))
+      .filter((c): c is number => c !== undefined && c !== targetIdx);
+
+    if (mappedChildren.length === 0) continue;
+
+    if (newlyCreatedSet.has(targetIdx)) {
+      const uniqueNewChildren: number[] = [];
+      for (const childIdx of mappedChildren) {
+        if (
+          !newlyCreatedSet.has(childIdx) ||
+          existingChildSet.has(childIdx) ||
+          uniqueNewChildren.includes(childIdx) ||
+          isAncestor(childIdx, targetIdx)
+        ) continue;
+        uniqueNewChildren.push(childIdx);
+        existingChildSet.add(childIdx);
+        parentOf.set(childIdx, targetIdx);
+      }
+      if (uniqueNewChildren.length > 0) {
+        baseNodes[targetIdx].children = uniqueNewChildren;
+      }
+    } else {
+      const existingChildren = baseNodes[targetIdx].children ?? [];
+      for (const childIdx of mappedChildren) {
+        if (
+          newlyCreatedSet.has(childIdx) &&
+          !existingChildSet.has(childIdx) &&
+          !existingChildren.includes(childIdx) &&
+          !isAncestor(childIdx, targetIdx)
+        ) {
+          existingChildren.push(childIdx);
+          baseNodes[targetIdx].children = existingChildren;
+          existingChildSet.add(childIdx);
+          parentOf.set(childIdx, targetIdx);
+        }
       }
     }
   }
@@ -533,7 +592,7 @@ export function mergeGlbAnimations(
     }
 
     // 4. Node mapping & hierarchy reconstruction
-    const nodeMap = buildNodeIndexMap(targetMeshGltf, sourceAnimGltf);
+    const nodeMap = buildNodeIndexMap(targetMeshGltf, sourceAnimGltf, sourceAnimBin.byteLength);
 
     // 5. Skins mapping
     targetMeshGltf.skins ??= [];
@@ -552,7 +611,12 @@ export function mergeGlbAnimations(
         );
 
         if (existingSkin) {
-          if (existingSkin.inverseBindMatrices === undefined && skin.inverseBindMatrices !== undefined) {
+          if (
+            existingSkin.inverseBindMatrices === undefined &&
+            skin.inverseBindMatrices !== undefined &&
+            existingSkin.joints.length === mappedJoints.length &&
+            existingSkin.joints.every((j, i) => j === mappedJoints[i])
+          ) {
             existingSkin.inverseBindMatrices = baseAccessorsCount + skin.inverseBindMatrices;
           }
           continue;

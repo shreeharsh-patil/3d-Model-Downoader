@@ -11,6 +11,7 @@ export class PolyHavenProvider implements ModelProvider {
     if (!url) return false;
     try {
       const parsed = new URL(url);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
       const host = parsed.hostname.toLowerCase();
       return (
         host === 'polyhaven.com' ||
@@ -41,16 +42,16 @@ export class PolyHavenProvider implements ModelProvider {
     if (!url || typeof url !== 'string') return false;
     try {
       const parsed = new URL(url);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
       const pathname = parsed.pathname.toLowerCase();
-      const is3d = pathname.endsWith('.glb') || pathname.includes('.glb') || pathname.endsWith('.gltf');
+      const is3d = /\.(?:glb|gltf)$/i.test(pathname);
       if (!is3d) return false;
 
       const host = parsed.hostname.toLowerCase();
       return (
-        host.includes('polyhaven.com') ||
-        host.includes('polyhaven.org') ||
-        host.includes('dl.polyhaven.org') ||
-        host.includes('cloudfront.net')
+        host === 'polyhaven.com' || host.endsWith('.polyhaven.com') ||
+        host === 'polyhaven.org' || host.endsWith('.polyhaven.org') ||
+        host === 'cloudfront.net' || host.endsWith('.cloudfront.net')
       );
     } catch {
       return false;

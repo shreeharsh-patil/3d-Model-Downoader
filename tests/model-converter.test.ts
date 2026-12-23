@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Document, WebIO } from '@gltf-transform/core';
-import { convertModel, FORMAT_LABELS, FORMAT_MIME_TYPES } from '../src/lib/model-converter';
+import { convertFbxToGlb, convertModel, FORMAT_LABELS, FORMAT_MIME_TYPES } from '../src/lib/model-converter';
+import { validateGlb } from '../src/lib/glb-validator';
 
 import { unzipSync } from 'fflate';
 
@@ -147,5 +148,71 @@ describe('Model Converter', () => {
     const textureFile = fileNames.find((f) => f.includes('baseColor') || f.includes('albedo'));
     expect(textureFile).toBeDefined();
     expect(textureFile).toMatch(/\.png$/i);
+  });
+
+  it('converts FBX NurbsCurve line materials to MeshBasicMaterial without GLTFExporter warnings', async () => {
+    const asciiFbx = `; FBX 7.4.0 project file
+FBXHeaderExtension:  {
+\tFBXHeaderVersion: 1003
+\tFBXVersion: 7400
+}
+Objects:  {
+\tGeometry: 100, "Geometry::TestCurve", "NurbsCurve" {
+\t\tOrder: 2
+\t\tForm: "Open"
+\t\tKnotVector: *4 {
+\t\t\ta: 0,0,1,1
+\t\t}
+\t\tPoints: *8 {
+\t\t\ta: 0,0,0,1, 1,0,0,1
+\t\t}
+\t}
+\tModel: 200, "Model::TestCurve", "NurbsCurve" {
+\t\tVersion: 232
+\t\tProperties70:  {
+\t\t}
+\t}
+}
+Connections:  {
+\tC: "OO",200,0
+\tC: "OO",100,200
+}
+`;
+    const fbxBytes = new TextEncoder().encode(asciiFbx);
+    const fbxBuffer = fbxBytes.buffer.slice(fbxBytes.byteOffset, fbxBytes.byteOffset + fbxBytes.byteLength);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const originalFileReader = globalThis.FileReader;
+
+    class MockFileReader {
+      result: ArrayBuffer | null = null;
+      onloadend: (() => void) | null = null;
+      readAsArrayBuffer(blob: Blob) {
+        void blob.arrayBuffer().then((buf) => {
+          this.result = buf;
+          this.onloadend?.();
+        });
+      }
+    }
+    vi.stubGlobal('FileReader', MockFileReader);
+
+    try {
+      const glbBuffer = await convertFbxToGlb(fbxBuffer);
+      expect(validateGlb(glbBuffer).valid).toBe(true);
+      const view = new DataView(glbBuffer);
+      const jsonLength = view.getUint32(12, true);
+      const jsonText = new TextDecoder().decode(new Uint8Array(glbBuffer, 20, jsonLength)).trim();
+      const gltfJson = JSON.parse(jsonText) as { extensionsUsed?: string[]; materials?: Array<{ extensions?: Record<string, unknown> }> };
+      expect(gltfJson.extensionsUsed).toContain('KHR_materials_unlit');
+      expect(gltfJson.materials?.[0]?.extensions).toHaveProperty('KHR_materials_unlit');
+      const warningMessages = warnSpy.mock.calls.map((args) => String(args[0]));
+      expect(warningMessages).not.toContain('GLTFExporter: Use MeshStandardMaterial or MeshBasicMaterial for best results.');
+    } finally {
+      if (originalFileReader === undefined) {
+        Reflect.deleteProperty(globalThis, 'FileReader');
+      } else {
+        vi.stubGlobal('FileReader', originalFileReader);
+      }
+      warnSpy.mockRestore();
+    }
   });
 });

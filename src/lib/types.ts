@@ -1,6 +1,6 @@
 export type WebsiteId = 'meshy' | 'tripo' | 'luma' | 'rodin' | 'sketchfab' | 'polypizza' | 'polyhaven';
 
-export type ModelFormat = 'glb' | 'gltf';
+export type ModelFormat = 'glb' | 'gltf' | 'fbx';
 
 export type ModelStatus =
   | 'detecting'
@@ -97,7 +97,7 @@ export interface TabModelState {
 
 export type TextureFormat = 'default' | 'webp' | 'png' | 'jpg';
 
-export type ExportFormat = 'glb' | 'stl' | 'obj' | 'usdz' | 'textures';
+export type ExportFormat = 'glb' | 'fbx' | 'stl' | 'obj' | 'usdz' | 'textures';
 
 export interface DownloadHistoryItem {
   id: string;
@@ -132,6 +132,7 @@ export interface PageState {
   hasDecodedGlb: boolean;
   hasActiveModel: boolean;
   activeModelUrl?: string;
+  activeModelFormat?: ModelFormat;
   modelName?: string;
   previewUrl?: string;
   pendingDownload: boolean;

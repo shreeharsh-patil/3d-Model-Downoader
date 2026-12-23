@@ -43,6 +43,13 @@ export function getMeshyPageModelHint(url: string, baseUrl = 'https://www.meshy.
   try {
     const parsed = new URL(url, baseUrl);
 
+    // Community /posts/<slug>-<postUuid> pages embed a showcase post UUID that
+    // differs from the underlying /tasks/<taskUuid> model asset ID. Treat them
+    // like generic workspace routes so the active viewer model is accepted.
+    if (/^\/posts(?:\/|$)/i.test(parsed.pathname)) {
+      return undefined;
+    }
+
     for (const key of ['taskId', 'task_id', 'modelId', 'model_id', 'id', 'animationId', 'animation_id']) {
       const value = parsed.searchParams.get(key);
       if (value && /^[a-z0-9_-]{8,}$/i.test(value) && !NON_MODEL_SEGMENTS.has(value.toLowerCase())) {

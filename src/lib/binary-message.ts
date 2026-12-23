@@ -1,8 +1,8 @@
 export const DEFAULT_CHUNK_SIZE = 8 * 1024 * 1024; // 8 MiB binary per chunk (~10.6 MiB base64)
 
 export function encodeBufferSlice(buffer: ArrayBuffer, start: number, end: number): string {
-  const actualEnd = Math.min(end, buffer.byteLength);
-  const actualStart = Math.min(start, actualEnd);
+  const actualEnd = Math.max(0, Math.min(end, buffer.byteLength));
+  const actualStart = Math.max(0, Math.min(start, actualEnd));
   const length = actualEnd - actualStart;
 
   if (typeof Buffer !== 'undefined') {

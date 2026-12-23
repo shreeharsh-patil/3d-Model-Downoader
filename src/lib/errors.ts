@@ -16,7 +16,7 @@ export class UnsupportedProviderError extends DownloaderError {
     super(
       `Unsupported provider or URL: ${url ?? 'unknown'}`,
       'UNSUPPORTED_PROVIDER',
-      'Open a supported 3D model website (Meshy or Tripo3D).',
+      'Open a supported 3D model website (Meshy, Tripo3D, Luma AI, Rodin, Sketchfab, Poly Pizza, or Poly Haven).',
     );
   }
 }

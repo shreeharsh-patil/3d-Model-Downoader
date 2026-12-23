@@ -7,7 +7,7 @@ class Logger {
     this.enabled = enabled;
   }
 
-  private sanitize(arg: unknown): unknown {
+  private sanitize(arg: unknown, seen = new WeakSet<object>()): unknown {
     if (arg === null || arg === undefined) return arg;
     if (typeof arg === 'string') {
       return arg
@@ -16,20 +16,19 @@ class Logger {
         .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]+/gi, '$1[REDACTED]');
     }
     if (typeof arg === 'object') {
-      if (arg instanceof Error) return `${arg.name}: ${this.sanitize(arg.message)}`;
-      if (arg && typeof (arg as { message?: unknown }).message === 'string') {
-        return this.sanitize((arg as { message: string }).message);
-      }
+      if (seen.has(arg)) return '[Circular]';
+      if (arg instanceof Error) return `${arg.name}: ${this.sanitize(arg.message, seen)}`;
       if (ArrayBuffer.isView(arg) || arg instanceof ArrayBuffer) {
         return `[Binary ${(arg as ArrayBuffer).byteLength ?? (arg as Uint8Array).byteLength} bytes]`;
       }
+      seen.add(arg);
       try {
         const sanitized: Record<string, unknown> = {};
         for (const [key, val] of Object.entries(arg as Record<string, unknown>)) {
           if (/signature|token|auth|cookie|password|secret/i.test(key)) {
             sanitized[key] = '[REDACTED]';
           } else {
-            sanitized[key] = this.sanitize(val);
+            sanitized[key] = this.sanitize(val, seen);
           }
         }
         return sanitized;

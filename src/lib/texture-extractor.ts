@@ -1,4 +1,5 @@
 import { WebIO } from '@gltf-transform/core';
+import { ALL_EXTENSIONS } from '@gltf-transform/extensions';
 import { strToU8, zipSync } from 'fflate';
 import { logger } from './logger';
 
@@ -15,13 +16,29 @@ function getExtensionForMime(mime?: string, data?: Uint8Array): string {
     if (lower.includes('png')) return 'png';
     if (lower.includes('jpeg') || lower.includes('jpg')) return 'jpg';
     if (lower.includes('webp')) return 'webp';
+    if (lower.includes('avif')) return 'avif';
     if (lower.includes('ktx2')) return 'ktx2';
   }
 
   if (data && data.length >= 4) {
     if (data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47) return 'png';
     if (data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'jpg';
-    if (data[0] === 0x52 && data[1] === 0x49 && data[2] === 0x46 && data[3] === 0x46) return 'webp';
+    if (
+      data.length >= 12 &&
+      data[0] === 0x52 && data[1] === 0x49 && data[2] === 0x46 && data[3] === 0x46 &&
+      data[8] === 0x57 && data[9] === 0x45 && data[10] === 0x42 && data[11] === 0x50
+    ) return 'webp';
+    if (
+      data.length >= 12 &&
+      data[0] === 0xab && data[1] === 0x4b && data[2] === 0x54 && data[3] === 0x58 &&
+      data[4] === 0x20 && data[5] === 0x32 && data[6] === 0x30 && data[7] === 0xbb &&
+      data[8] === 0x0d && data[9] === 0x0a && data[10] === 0x1a && data[11] === 0x0a
+    ) return 'ktx2';
+    if (
+      data.length >= 12 &&
+      data[4] === 0x66 && data[5] === 0x74 && data[6] === 0x79 && data[7] === 0x70 &&
+      data[8] === 0x61 && data[9] === 0x76 && data[10] === 0x69 && (data[11] === 0x66 || data[11] === 0x73)
+    ) return 'avif';
   }
 
   return 'png';
@@ -33,7 +50,7 @@ export async function extractPbrTextures(
 ): Promise<ExtractedTextureZip> {
   logger.info('TextureExtractor', `Extracting PBR textures from GLB (${glbBuffer.byteLength} bytes)...`);
 
-  const io = new WebIO();
+  const io = new WebIO().registerExtensions(ALL_EXTENSIONS);
   const document = await io.readBinary(new Uint8Array(glbBuffer));
   const root = document.getRoot();
   const materials = root.listMaterials();
@@ -64,7 +81,7 @@ export async function extractPbrTextures(
     if (emissive && !textureSlots.has(emissive)) textureSlots.set(emissive, { materialName: matName, slot: 'emissive' });
   }
 
-  const cleanBaseName = modelName.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const cleanBaseName = modelName.replace(/\.[^/.]+$/, '').replace(/[^a-zA-Z0-9_-]/g, '_').replace(/^_+|_+$/g, '') || 'model';
   const zipFiles: Record<string, Uint8Array> = {};
   const extractedFiles: string[] = [];
   const usedFileNames = new Set<string>();
@@ -79,10 +96,11 @@ export async function extractPbrTextures(
 
     let filename: string;
     if (slotInfo) {
-      const matPrefix = materials.length > 1 ? `${slotInfo.materialName}_` : '';
+      const safeMatName = slotInfo.materialName.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/^_+|_+$/g, '') || 'material';
+      const matPrefix = materials.length > 1 ? `${safeMatName}_` : '';
       filename = `${cleanBaseName}_${matPrefix}${slotInfo.slot}.${ext}`;
     } else {
-      const customName = tex.getName();
+      const customName = tex.getName()?.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/^_+|_+$/g, '');
       filename = customName
         ? `${cleanBaseName}_${customName}.${ext}`
         : `${cleanBaseName}_texture_${String(i + 1).padStart(2, '0')}.${ext}`;

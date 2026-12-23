@@ -71,7 +71,12 @@ function resolveUrl(input: unknown): string | undefined {
 
 const MESHY_ASSET_MARKER = /(?:\.(?:glb|meshy)(?:[?#]|$)|\/(?:model|mesh|animation|rigged|motion|rig)\.(?:json|meshy|glb)(?:[?#]|$)|\/texture_[^/?#]+\.png(?:[?#]|$))/i;
 
-export function findMeshyAssetUrlsInObject(value: unknown, baseUrl: string, found: string[] = []): string[] {
+export function findMeshyAssetUrlsInObject(
+  value: unknown,
+  baseUrl: string,
+  found: string[] = [],
+  seen = new Set<object>(),
+): string[] {
   if (typeof value === 'string') {
     if (!MESHY_ASSET_MARKER.test(value)) return found;
     try {
@@ -82,17 +87,44 @@ export function findMeshyAssetUrlsInObject(value: unknown, baseUrl: string, foun
     }
     return found;
   }
-  if (!value || typeof value !== 'object') return found;
+  if (!value || typeof value !== 'object' || seen.has(value)) return found;
+  seen.add(value);
   for (const item of Array.isArray(value) ? value : Object.values(value as Record<string, unknown>)) {
-    findMeshyAssetUrlsInObject(item, baseUrl, found);
+    findMeshyAssetUrlsInObject(item, baseUrl, found, seen);
   }
   return found;
+}
+
+function modelKeysMatch(a: string, b: string): boolean {
+  if (a === b) return true;
+  const cleanA = a.replace(/\/+$/, '');
+  const cleanB = b.replace(/\/+$/, '');
+  return cleanA === cleanB || cleanA.startsWith(`${cleanB}/`) || cleanB.startsWith(`${cleanA}/`);
+}
+
+function isHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
 }
 
 export function installMeshyMainWorldHook() {
   const w = window as typeof window & Record<string, unknown>;
   if (w[INSTALLED_KEY]) {
-    postToContent('installed', { at: Date.now(), url: window.location.href });
+    try {
+      const targetOrigin = window.location.origin && window.location.origin !== 'null'
+        ? window.location.origin
+        : '*';
+      window.postMessage(
+        { source: BRIDGE_SOURCE, type: 'installed', payload: { at: Date.now(), url: window.location.href } },
+        targetOrigin,
+      );
+    } catch {
+      // ignore
+    }
     return;
   }
   w[INSTALLED_KEY] = true;
@@ -108,12 +140,32 @@ export function installMeshyMainWorldHook() {
       if (buffer.byteLength < 20) return { hasMeshes: false, hasAnimations: false, isMotionClip: false };
       const view = new DataView(buffer);
       const jsonLen = view.getUint32(12, true);
-      if (jsonLen > 0 && jsonLen <= buffer.byteLength - 20) {
-        const slice = new Uint8Array(buffer, 20, Math.min(jsonLen, 8192));
-        const text = new TextDecoder().decode(slice);
-        const hasAnimations = /"animations"\s*:\s*\[\s*\{/u.test(text) || text.includes('"animations":');
-        const hasMeshes = /"meshes"\s*:\s*\[\s*\{/u.test(text) || text.includes('"meshes":');
-        const isDummyMannequin = text.includes('meshData') || text.includes('dummy') || text.includes('Armature_mesh');
+      const jsonType = view.getUint32(16, true);
+      if (jsonType === 0x4e4f534a && jsonLen > 0 && jsonLen <= buffer.byteLength - 20 && jsonLen <= 8 * 1024 * 1024) {
+        const jsonBytes = new Uint8Array(buffer, 20, jsonLen);
+        const text = new TextDecoder().decode(jsonBytes).replace(/[\u0000\s]+$/u, '');
+        const gltf = JSON.parse(text) as {
+          animations?: unknown[];
+          meshes?: Array<{ name?: string; primitives?: Array<{ attributes?: Record<string, number> }> }>;
+          accessors?: Array<{ count?: number }>;
+        };
+        const animations = Array.isArray(gltf.animations) ? gltf.animations : [];
+        const meshes = Array.isArray(gltf.meshes) ? gltf.meshes : [];
+        const hasAnimations = animations.length > 0;
+        const hasMeshes = meshes.length > 0;
+        let isDummyMannequin = false;
+        if (meshes.length === 1) {
+          const meshName = (meshes[0]?.name ?? '').toLowerCase();
+          if (
+            meshName.includes('meshdata') ||
+            meshName.includes('armature') ||
+            meshName.includes('dummy') ||
+            meshName.includes('mannequin') ||
+            meshName.includes('preview')
+          ) {
+            isDummyMannequin = true;
+          }
+        }
         const isMotionClip = hasAnimations && (buffer.byteLength < 350 * 1024 || isDummyMannequin || !hasMeshes);
         return {
           hasMeshes: hasMeshes && !isDummyMannequin,
@@ -127,16 +179,22 @@ export function installMeshyMainWorldHook() {
     return { hasMeshes: true, hasAnimations: false, isMotionClip: false };
   }
 
-  function recordWorkerRequest(worker: Worker, message: unknown) {
-    if (!latestCandidate) return;
+  function recordWorkerRequest(worker: Worker, message: unknown): { record: WorkerRequestRecord; evicted?: WorkerRequestRecord } | undefined {
+    if (!latestCandidate) return undefined;
     // Initialization messages have no model output and must not occupy the
     // FIFO slot later used by a decode response without a request id.
     const type = (message as { type?: unknown } | null)?.type;
-    if (typeof type === 'string' && /^(init|initialize|load|ready|authorize|auth)$/i.test(type)) return;
+    if (typeof type === 'string' && /^(init|initialize|load|ready|authorize|auth)$/i.test(type)) return undefined;
     const queue = workerRequests.get(worker) ?? [];
-    queue.push({ candidate: { ...latestCandidate }, correlationId: getCorrelationId(message) });
-    if (queue.length > 32) queue.splice(0, queue.length - 32);
+    const record: WorkerRequestRecord = { candidate: { ...latestCandidate }, correlationId: getCorrelationId(message) };
+    queue.push(record);
+    let evicted: WorkerRequestRecord | undefined;
+    if (queue.length > 32) {
+      evicted = queue.shift();
+      if (queue.length > 32) queue.splice(0, queue.length - 32);
+    }
     workerRequests.set(worker, queue);
+    return { record, evicted };
   }
 
   function takeWorkerCandidate(worker: Worker, message: unknown): DetectionRecord | undefined {
@@ -151,6 +209,7 @@ export function installMeshyMainWorldHook() {
   function modelKeyFromAssetUrl(url: string): string | undefined {
     try {
       const parsed = new URL(url, window.location.href);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
       const directory = parsed.pathname.replace(/\/[^/]+$/, '');
       return directory && directory !== '/' ? `${parsed.origin}${directory}` : undefined;
     } catch {
@@ -197,9 +256,12 @@ export function installMeshyMainWorldHook() {
       }
     }
     try {
+      const targetOrigin = window.location.origin && window.location.origin !== 'null'
+        ? window.location.origin
+        : '*';
       window.postMessage(
         { source: BRIDGE_SOURCE, type, payload },
-        '*',
+        targetOrigin,
         transfer,
       );
     } catch {
@@ -276,9 +338,21 @@ export function installMeshyMainWorldHook() {
 
     const nativeWorkerPostMessage = NativeWorker.prototype.postMessage;
     NativeWorker.prototype.postMessage = function (message: unknown, transferOrOptions?: Transferable[] | StructuredSerializeOptions) {
-      recordWorkerRequest(this, message);
-      if (transferOrOptions === undefined) return nativeWorkerPostMessage.call(this, message);
-      return nativeWorkerPostMessage.call(this, message, transferOrOptions as StructuredSerializeOptions);
+      const recorded = recordWorkerRequest(this, message);
+      try {
+        if (transferOrOptions === undefined) return nativeWorkerPostMessage.call(this, message);
+        return nativeWorkerPostMessage.call(this, message, transferOrOptions as StructuredSerializeOptions);
+      } catch (error) {
+        if (recorded) {
+          const queue = workerRequests.get(this);
+          if (queue) {
+            const idx = queue.lastIndexOf(recorded.record);
+            if (idx !== -1) queue.splice(idx, 1);
+            if (recorded.evicted) queue.unshift(recorded.evicted);
+          }
+        }
+        throw error;
+      }
     };
 
     const onmessageDescriptor = Object.getOwnPropertyDescriptor(NativeWorker.prototype, 'onmessage');
@@ -356,21 +430,24 @@ export function installMeshyMainWorldHook() {
     void blob.slice(0, 12).arrayBuffer().then(async (header) => {
       if (!looksLikeGlb(header)) return;
       const buffer = await blob.arrayBuffer();
-      lastCapturedBlob = { buffer: buffer.slice(0), capturedAt: Date.now(), modelKey: capturedCandidate?.modelKey };
+      const canPromote = !latestCandidate || (capturedCandidate !== undefined && latestCandidate.id === capturedCandidate.id);
 
       const activeCandidate: DetectionRecord = capturedCandidate ?? {
         id: `meshy-blob-${Date.now()}-${++detectionSequence}`,
         modelKey: window.location.href.split('?')[0].split('#')[0],
         detectedAt: Date.now(),
       };
-      latestCandidate = activeCandidate;
-      postToContent('model-binary-detected', {
-        url: activeCandidate.binaryUrl ?? activeCandidate.modelKey,
-        pageUrl: window.location.href,
-        capturedAt: Date.now(),
-        modelKey: activeCandidate.modelKey,
-        detectionId: activeCandidate.id,
-      });
+      if (canPromote) {
+        lastCapturedBlob = { buffer: buffer.slice(0), capturedAt: Date.now(), modelKey: capturedCandidate?.modelKey };
+        latestCandidate = activeCandidate;
+        postToContent('model-binary-detected', {
+          url: activeCandidate.binaryUrl ?? activeCandidate.modelKey,
+          pageUrl: window.location.href,
+          capturedAt: Date.now(),
+          modelKey: activeCandidate.modelKey,
+          detectionId: activeCandidate.id,
+        });
+      }
 
       postToContent('glb-ready', {
         data: buffer, byteLength: buffer.byteLength, capturedAt: Date.now(),
@@ -387,8 +464,10 @@ export function installMeshyMainWorldHook() {
     return url;
   };
 
-  if (typeof Response !== 'undefined' && Response.prototype?.arrayBuffer) {
-    const nativeResponseArrayBuffer = Response.prototype.arrayBuffer;
+  const nativeResponseArrayBuffer = typeof Response !== 'undefined' && Response.prototype?.arrayBuffer
+    ? Response.prototype.arrayBuffer
+    : undefined;
+  if (nativeResponseArrayBuffer) {
     Response.prototype.arrayBuffer = function () {
       return nativeResponseArrayBuffer.apply(this).then((buffer: ArrayBuffer) => {
         if (looksLikeGlb(buffer)) {
@@ -414,8 +493,10 @@ export function installMeshyMainWorldHook() {
     };
   }
 
-  if (typeof Response !== 'undefined' && Response.prototype?.blob) {
-    const nativeResponseBlob = Response.prototype.blob;
+  const nativeResponseBlob = typeof Response !== 'undefined' && Response.prototype?.blob
+    ? Response.prototype.blob
+    : undefined;
+  if (nativeResponseBlob) {
     Response.prototype.blob = function () {
       return nativeResponseBlob.apply(this).then((blob: Blob) => {
         if (blob && blob.size >= 12) {
@@ -439,6 +520,7 @@ export function installMeshyMainWorldHook() {
 
     promise
       .then((res) => {
+        if (!res.ok) return undefined;
         if (!(res.headers.get('content-type')?.toLowerCase() ?? '').includes('json')) return undefined;
         return res.clone().json().then((json) => ({ json, responseUrl: res.url || resolvedUrl || window.location.href }));
       })
@@ -458,9 +540,13 @@ export function installMeshyMainWorldHook() {
     if (resolvedUrl && meshyProvider.isBinaryAsset(resolvedUrl)) {
       const requestCandidate = recordDetection(resolvedUrl, true);
       promise
-        .then((res) => res.clone().arrayBuffer())
+        .then((res) => {
+          if (!res.ok) return undefined;
+          const cloned = res.clone();
+          return nativeResponseArrayBuffer ? nativeResponseArrayBuffer.call(cloned) : cloned.arrayBuffer();
+        })
         .then((buffer) => {
-          if (looksLikeGlb(buffer)) {
+          if (buffer && looksLikeGlb(buffer)) {
             if (!requestCandidate) return;
             const copy = buffer.slice(0);
             postToContent('glb-ready', { data: copy, byteLength: copy.byteLength, capturedAt: Date.now(), url: resolvedUrl, modelKey: requestCandidate.modelKey, detectionId: requestCandidate.id }, [copy]);
@@ -474,6 +560,8 @@ export function installMeshyMainWorldHook() {
 
   if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype?.open) {
     const nativeXhrOpen = XMLHttpRequest.prototype.open;
+    const attachedXhrs = new WeakSet<XMLHttpRequest>();
+    const xhrMeta = new WeakMap<XMLHttpRequest, { resolvedUrl?: string; requestCandidate?: DetectionRecord }>();
     XMLHttpRequest.prototype.open = function (method: string, url: string | URL, ...rest: unknown[]) {
       try {
         inspectUrl(url);
@@ -482,56 +570,63 @@ export function installMeshyMainWorldHook() {
       }
 
       const resolvedUrl = resolveUrl(url);
-      this.addEventListener('load', () => {
-        try {
-          const contentType = this.getResponseHeader('content-type')?.toLowerCase() ?? '';
-          let json: unknown;
-          if (this.responseType === 'json' && this.response) json = this.response;
-          else if ((this.responseType === '' || this.responseType === 'text') && contentType.includes('json')) json = JSON.parse(this.responseText);
-          if (json) {
-            const assetUrls = findMeshyAssetUrlsInObject(json, this.responseURL || resolvedUrl || window.location.href);
-            const modelUrls = assetUrls.filter((assetUrl) => meshyProvider.isModelAsset(assetUrl));
-            const routeHint = meshyProvider.extractModelId(window.location.href)?.toLowerCase();
-            const filtered = routeHint ? modelUrls.filter((assetUrl) => assetUrl.toLowerCase().includes(routeHint)) : [];
-            const selected = filtered.length > 0 ? filtered : modelUrls;
-            for (const assetUrl of selected) inspectUrl(assetUrl);
-            for (const textureUrl of assetUrls.filter((assetUrl) => meshyProvider.isTexture(assetUrl))) inspectUrl(textureUrl);
-          }
-        } catch {
-          // ignore non-JSON, inaccessible, and malformed responses
-        }
-      });
-
       const requestCandidate = resolvedUrl && meshyProvider.isBinaryAsset(resolvedUrl)
         ? recordDetection(resolvedUrl, true)
         : undefined;
+      xhrMeta.set(this, { resolvedUrl, requestCandidate });
 
-      this.addEventListener('load', () => {
-        try {
-          const resp = this.response;
-          if (resp instanceof Blob && resp.size >= 12) {
-            captureLoadedBlob(resp, requestCandidate ?? latestCandidate);
-          } else if (resp instanceof ArrayBuffer && looksLikeGlb(resp)) {
-            const cand = requestCandidate ?? (resolvedUrl ? recordDetection(resolvedUrl, true) : undefined) ?? latestCandidate ?? {
-              id: `meshy-xhr-${Date.now()}-${++detectionSequence}`,
-              modelKey: window.location.href.split('?')[0].split('#')[0],
-              detectedAt: Date.now(),
-            };
-            latestCandidate = cand;
-            const copy = resp.slice(0);
-            postToContent('glb-ready', {
-              data: copy,
-              byteLength: copy.byteLength,
-              capturedAt: Date.now(),
-              url: resolvedUrl ?? cand.binaryUrl,
-              modelKey: cand.modelKey,
-              detectionId: cand.id,
-            }, [copy]);
+      if (!attachedXhrs.has(this)) {
+        attachedXhrs.add(this);
+        this.addEventListener('load', () => {
+          const meta = xhrMeta.get(this);
+          const reqUrl = meta?.resolvedUrl;
+          const reqCand = meta?.requestCandidate;
+          try {
+            if (this.status !== 0 && (this.status < 200 || this.status >= 300)) return;
+            const contentType = this.getResponseHeader('content-type')?.toLowerCase() ?? '';
+            let json: unknown;
+            if (this.responseType === 'json' && this.response) json = this.response;
+            else if ((this.responseType === '' || this.responseType === 'text') && contentType.includes('json')) json = JSON.parse(this.responseText);
+            if (json) {
+              const assetUrls = findMeshyAssetUrlsInObject(json, this.responseURL || reqUrl || window.location.href);
+              const modelUrls = assetUrls.filter((assetUrl) => meshyProvider.isModelAsset(assetUrl));
+              const routeHint = meshyProvider.extractModelId(window.location.href)?.toLowerCase();
+              const filtered = routeHint ? modelUrls.filter((assetUrl) => assetUrl.toLowerCase().includes(routeHint)) : [];
+              const selected = filtered.length > 0 ? filtered : modelUrls;
+              for (const assetUrl of selected) inspectUrl(assetUrl);
+              for (const textureUrl of assetUrls.filter((assetUrl) => meshyProvider.isTexture(assetUrl))) inspectUrl(textureUrl);
+            }
+          } catch {
+            // ignore non-JSON, inaccessible, and malformed responses
           }
-        } catch {
-          // ignore
-        }
-      });
+
+          try {
+            if (this.status !== 0 && (this.status < 200 || this.status >= 300)) return;
+            const resp = this.response;
+            if (resp instanceof Blob && resp.size >= 12) {
+              captureLoadedBlob(resp, reqCand ?? latestCandidate);
+            } else if (resp instanceof ArrayBuffer && looksLikeGlb(resp)) {
+              const cand = reqCand ?? (reqUrl ? recordDetection(reqUrl, true) : undefined) ?? latestCandidate ?? {
+                id: `meshy-xhr-${Date.now()}-${++detectionSequence}`,
+                modelKey: window.location.href.split('?')[0].split('#')[0],
+                detectedAt: Date.now(),
+              };
+              latestCandidate = cand;
+              const copy = resp.slice(0);
+              postToContent('glb-ready', {
+                data: copy,
+                byteLength: copy.byteLength,
+                capturedAt: Date.now(),
+                url: reqUrl ?? cand.binaryUrl,
+                modelKey: cand.modelKey,
+                detectionId: cand.id,
+              }, [copy]);
+            }
+          } catch {
+            // ignore
+          }
+        });
+      }
 
       return (nativeXhrOpen as Function).apply(this, [method, url, ...rest]);
     };
@@ -550,9 +645,10 @@ export function installMeshyMainWorldHook() {
         const download = this.download;
         if (href && (download || /\.glb(?:[?#]|$)/i.test(href))) {
           if (href.startsWith('blob:')) {
+            const clickCandidate = latestCandidate ? { ...latestCandidate } : undefined;
             void (window.fetch || fetch)(href)
-              .then((r) => r.blob())
-              .then((b) => captureLoadedBlob(b, latestCandidate))
+              .then((r) => (nativeResponseBlob ? nativeResponseBlob.call(r) : r.blob()))
+              .then((b) => captureLoadedBlob(b, clickCandidate))
               .catch(() => {});
           } else if (meshyProvider.isBinaryAsset(href) || /\.glb(?:[?#]|$)/i.test(href)) {
             inspectUrl(href);
@@ -591,7 +687,7 @@ export function installMeshyMainWorldHook() {
       const candidate = latestCandidate ? { ...latestCandidate } : undefined;
       if (!candidate) return;
       const reqKey = data.modelKey ? String(data.modelKey) : undefined;
-      if (reqKey && candidate.modelKey !== reqKey && !candidate.modelKey.includes(reqKey) && !reqKey.includes(candidate.modelKey)) {
+      if (reqKey && !modelKeysMatch(candidate.modelKey, reqKey)) {
         return;
       }
       const sendBuffer = (buffer: ArrayBuffer, targetCandidate?: DetectionRecord) => {
@@ -611,37 +707,35 @@ export function installMeshyMainWorldHook() {
           detectionId: activeRec.id,
         }, [copy]);
       };
+      const sendBufferSafe = (buffer: ArrayBuffer, targetCandidate?: DetectionRecord) => {
+        try {
+          sendBuffer(buffer, targetCandidate);
+        } catch (error) {
+          postToContent('model-buffer-error', {
+            modelKey: (targetCandidate ?? candidate).modelKey,
+            error: error instanceof Error ? error.message : 'Unable to retrieve the model.',
+          });
+        }
+      };
 
-      const matchesDecoded = lastDecoded && (
-        lastDecoded.candidate.modelKey === candidate.modelKey ||
-        lastDecoded.candidate.modelKey.includes(candidate.modelKey) ||
-        candidate.modelKey.includes(lastDecoded.candidate.modelKey)
-      );
+      const matchesDecoded = lastDecoded && modelKeysMatch(lastDecoded.candidate.modelKey, candidate.modelKey);
 
       let sentBuffer = false;
-      if (lastDecodedMesh && (
-        lastDecodedMesh.candidate.modelKey === candidate.modelKey ||
-        lastDecodedMesh.candidate.modelKey.includes(candidate.modelKey) ||
-        candidate.modelKey.includes(lastDecodedMesh.candidate.modelKey)
-      )) {
-        sendBuffer(lastDecodedMesh.buffer, lastDecodedMesh.candidate);
+      if (lastDecodedMesh && modelKeysMatch(lastDecodedMesh.candidate.modelKey, candidate.modelKey)) {
+        sendBufferSafe(lastDecodedMesh.buffer, lastDecodedMesh.candidate);
         sentBuffer = true;
       }
-      if (lastDecodedAnim && lastDecodedAnim !== lastDecodedMesh && (
-        lastDecodedAnim.candidate.modelKey === candidate.modelKey ||
-        lastDecodedAnim.candidate.modelKey.includes(candidate.modelKey) ||
-        candidate.modelKey.includes(lastDecodedAnim.candidate.modelKey)
-      )) {
-        sendBuffer(lastDecodedAnim.buffer, lastDecodedAnim.candidate);
+      if (lastDecodedAnim && lastDecodedAnim !== lastDecodedMesh && modelKeysMatch(lastDecodedAnim.candidate.modelKey, candidate.modelKey)) {
+        sendBufferSafe(lastDecodedAnim.buffer, lastDecodedAnim.candidate);
         sentBuffer = true;
       }
       if (!sentBuffer && matchesDecoded && lastDecoded) {
-        sendBuffer(lastDecoded.buffer, lastDecoded.candidate);
+        sendBufferSafe(lastDecoded.buffer, lastDecoded.candidate);
         sentBuffer = true;
       } else if (!sentBuffer && lastCapturedBlob && (!candidate.binaryUrl || lastCapturedBlob.modelKey === candidate.modelKey || lastCapturedBlob.modelKey === undefined)) {
-        sendBuffer(lastCapturedBlob.buffer, candidate);
+        sendBufferSafe(lastCapturedBlob.buffer, candidate);
         sentBuffer = true;
-      } else if (!sentBuffer && candidate.binaryUrl) {
+      } else if (!sentBuffer && candidate.binaryUrl && isHttpUrl(candidate.binaryUrl)) {
         // Use the page's network context and only a URL already observed there.
         // Encrypted .meshy payloads must still be decoded by the site's viewer.
         void nativeFetch(candidate.binaryUrl, { signal: AbortSignal.timeout(25000) })
@@ -678,16 +772,12 @@ export function installMeshyMainWorldHook() {
       }
       const matchesDecoded = lastDecoded && (
         !latestCandidate ||
-        lastDecoded.candidate.modelKey === latestCandidate.modelKey ||
-        lastDecoded.candidate.modelKey.includes(latestCandidate.modelKey) ||
-        latestCandidate.modelKey.includes(lastDecoded.candidate.modelKey)
+        modelKeysMatch(lastDecoded.candidate.modelKey, latestCandidate.modelKey)
       );
       let sentStatusGlb = false;
       if (lastDecodedMesh && (
         !latestCandidate ||
-        lastDecodedMesh.candidate.modelKey === latestCandidate.modelKey ||
-        lastDecodedMesh.candidate.modelKey.includes(latestCandidate.modelKey) ||
-        latestCandidate.modelKey.includes(lastDecodedMesh.candidate.modelKey)
+        modelKeysMatch(lastDecodedMesh.candidate.modelKey, latestCandidate.modelKey)
       )) {
         const copy = lastDecodedMesh.buffer.slice(0);
         postToContent('glb-ready', { data: copy, byteLength: copy.byteLength, capturedAt: Date.now(), modelKey: lastDecodedMesh.candidate.modelKey, url: lastDecodedMesh.candidate.binaryUrl, detectionId: lastDecodedMesh.candidate.id }, [copy]);
@@ -695,9 +785,7 @@ export function installMeshyMainWorldHook() {
       }
       if (lastDecodedAnim && lastDecodedAnim !== lastDecodedMesh && (
         !latestCandidate ||
-        lastDecodedAnim.candidate.modelKey === latestCandidate.modelKey ||
-        lastDecodedAnim.candidate.modelKey.includes(latestCandidate.modelKey) ||
-        latestCandidate.modelKey.includes(lastDecodedAnim.candidate.modelKey)
+        modelKeysMatch(lastDecodedAnim.candidate.modelKey, latestCandidate.modelKey)
       )) {
         const copy = lastDecodedAnim.buffer.slice(0);
         postToContent('glb-ready', { data: copy, byteLength: copy.byteLength, capturedAt: Date.now(), modelKey: lastDecodedAnim.candidate.modelKey, url: lastDecodedAnim.candidate.binaryUrl, detectionId: lastDecodedAnim.candidate.id }, [copy]);
